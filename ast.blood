@@ -1,0 +1,945 @@
+/// Arena-backed lossless AST types, string dedent/unescape algorithms, and structural AST equivalence.
+namespace rnix
+
+/// Arena index referencing an `ExprNode` inside a `NixTree`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub idx: u64,
+}
+
+/// Binary operator kinds in the Nix Expression Language.
+@derive(Copy, Eq, Show)
+pub enum BinOpKind {
+    PipeLeft,
+    PipeRight,
+    Implication,
+    Or,
+    And,
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEq,
+    More,
+    MoreOrEq,
+    Update,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Concat,
+}
+
+/// Convert a binary operator token kind to `BinOpKind`.
+pub fn BinOpKind.from_token(k: TokenKind) -> Option<BinOpKind> {
+    match k {
+        .PipeLeft => .Some(.PipeLeft),
+        .PipeRight => .Some(.PipeRight),
+        .Implication => .Some(.Implication),
+        .OrOr => .Some(.Or),
+        .AndAnd => .Some(.And),
+        .Equal => .Some(.Equal),
+        .NotEqual => .Some(.NotEqual),
+        .Less => .Some(.Less),
+        .LessOrEq => .Some(.LessOrEq),
+        .More => .Some(.More),
+        .MoreOrEq => .Some(.MoreOrEq),
+        .Update => .Some(.Update),
+        .Add => .Some(.Add),
+        .Sub => .Some(.Sub),
+        .Mul => .Some(.Mul),
+        .Div => .Some(.Div),
+        .Concat => .Some(.Concat),
+        _ => .None,
+    }
+}
+
+/// Nix source symbol for a binary operator.
+pub fn BinOpKind.symbol(op: BinOpKind) -> str {
+    match op {
+        .PipeLeft => "<|",
+        .PipeRight => "|>",
+        .Implication => "->",
+        .Or => "||",
+        .And => "&&",
+        .Equal => "==",
+        .NotEqual => "!=",
+        .Less => "<",
+        .LessOrEq => "<=",
+        .More => ">",
+        .MoreOrEq => ">=",
+        .Update => "//",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Concat => "++",
+    }
+}
+
+/// Stable string name for JSON export and diagnostics.
+pub fn BinOpKind.name(op: BinOpKind) -> str {
+    match op {
+        .PipeLeft => "PipeLeft",
+        .PipeRight => "PipeRight",
+        .Implication => "Implication",
+        .Or => "Or",
+        .And => "And",
+        .Equal => "Equal",
+        .NotEqual => "NotEqual",
+        .Less => "Less",
+        .LessOrEq => "LessOrEq",
+        .More => "More",
+        .MoreOrEq => "MoreOrEq",
+        .Update => "Update",
+        .Add => "Add",
+        .Sub => "Sub",
+        .Mul => "Mul",
+        .Div => "Div",
+        .Concat => "Concat",
+    }
+}
+
+/// Precedence level matching official Nix `parser.y` and `rnix-parser` (higher binds tighter).
+pub fn BinOpKind.prec(op: BinOpKind) -> u64 {
+    match op {
+        .PipeLeft => 1u64,
+        .PipeRight => 2u64,
+        .Implication => 3u64,
+        .Or => 4u64,
+        .And => 5u64,
+        .Equal | .NotEqual => 6u64,
+        .Less | .LessOrEq | .More | .MoreOrEq => 7u64,
+        .Update => 8u64,
+        .Add | .Sub => 10u64,
+        .Mul | .Div => 11u64,
+        .Concat => 12u64,
+    }
+}
+
+/// True iff `op` is right-associative (`<|`, `->`, `//`, `++`).
+pub fn BinOpKind.is_right_assoc(op: BinOpKind) -> bool {
+    op is .PipeLeft | .Implication | .Update | .Concat
+}
+
+/// True iff `op` is non-associative (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+pub fn BinOpKind.is_non_assoc(op: BinOpKind) -> bool {
+    op is .Equal | .NotEqual | .Less | .LessOrEq | .More | .MoreOrEq
+}
+
+/// Prefix unary operator kinds in Nix (`!` logical invert, `-` numeric negate).
+@derive(Copy, Eq, Show)
+pub enum UnaryOpKind {
+    Invert,
+    Negate,
+}
+
+/// Source symbol for a unary operator.
+pub fn UnaryOpKind.symbol(op: UnaryOpKind) -> str {
+    match op {
+        .Invert => "!",
+        .Negate => "-",
+    }
+}
+
+/// Stable string name for JSON export and diagnostics.
+pub fn UnaryOpKind.name(op: UnaryOpKind) -> str {
+    match op {
+        .Invert => "Invert",
+        .Negate => "Negate",
+    }
+}
+
+/// Classification of Nix path literals.
+@derive(Copy, Eq, Show)
+pub enum PathKind {
+    Abs,
+    Rel,
+    Home,
+    Search,
+}
+
+/// Stable string name for a `PathKind`.
+pub fn PathKind.name(k: PathKind) -> str {
+    match k {
+        .Abs => "Abs",
+        .Rel => "Rel",
+        .Home => "Home",
+        .Search => "Search",
+    }
+}
+
+/// Parse a Nix integer literal string into `Option<i64>` without trapping on overflow.
+pub fn parse_nix_int(raw: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(raw)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parse a Nix floating-point literal (including `.5`, `1.`, `1.e2`) into `Option<f64>`.
+pub fn parse_nix_float(raw: str) -> Option<f64> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+    // Normalize Nix floats like `.5` -> `0.5`, `1.` -> `1.0`, `1.e2` -> `1.0e2` for RFC/IEEE parsing.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 2u64)
+    if raw.byte(0u64) == 46u8 {
+        buf.push_byte('0')
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        buf.push_byte(b)
+        if b == 46u8 {
+            let next_is_digit: bool = if i + 1u64 < n {
+                let nb: u8 = raw.byte(i + 1u64)
+                nb >= 48u8 && nb <= 57u8
+            } else {
+                false
+            }
+            if !next_is_digit {
+                buf.push_byte('0')
+            }
+        }
+        i += 1u64
+    }
+    let norm: str = buf.to_str() ?? ""
+    let res: Result<f64, std.Malformed> = try std.num.parse_f64(norm)
+    res.ok()
+}
+
+/// Non-string primitive literal values (`Int`, `Float`, `Uri`).
+@derive(Eq, Show)
+pub enum LiteralKind {
+    Int { pub raw: str, pub value: Option<i64> },
+    Float { pub raw: str },
+    Uri { pub raw: str },
+}
+
+/// Decode a `LiteralKind.Float` to `Option<f64>`.
+pub fn LiteralKind.as_f64(lit: LiteralKind) -> Option<f64> {
+    match lit {
+        .Float { raw } => parse_nix_float(raw),
+        _ => .None,
+    }
+}
+
+/// Raw segment inside a Nix `"..."` or `''...''` string node.
+@derive(Eq, Show)
+pub enum StrPart {
+    Literal { pub text: str, pub span: Span },
+    Interpol { pub expr: ExprId, pub span: Span },
+}
+
+/// Normalized (dedented and unescaped) segment of a Nix string node.
+@derive(Eq, Show)
+pub enum NormalizedStrPart {
+    Literal { pub text: str },
+    Interpol { pub expr: ExprId },
+}
+
+/// Segment inside a Nix path node (`Abs`, `Rel`, `Home`, `Search`).
+@derive(Eq, Show)
+pub enum PathPart {
+    Literal { pub text: str, pub span: Span },
+    Interpol { pub expr: ExprId, pub span: Span },
+}
+
+/// Attribute key segment inside an attrpath or `inherit` clause.
+@derive(Eq, Show)
+pub enum AttrKind {
+    Ident { pub name: str },
+    Str { pub expr: ExprId },
+    Dynamic { pub expr: ExprId },
+}
+
+/// Positioned attribute segment (`a`, `"foo"`, `${expr}`).
+@derive(Eq, Show)
+pub struct Attr {
+    pub kind: AttrKind,
+    pub span: Span,
+}
+
+/// Dot-separated attribute path (`a.b."c".${d}`).
+@derive(Eq, Show)
+pub struct Attrpath {
+    pub attrs: Vec<Attr>,
+    pub span: Span,
+}
+
+/// Binding entry inside `{ ... }`, `rec { ... }`, `let ... in`, or `let { ... }`.
+@derive(Eq, Show)
+pub enum Entry {
+    AttrpathValue { pub path: Attrpath, pub value: ExprId, pub span: Span },
+    Inherit { pub from: Option<ExprId>, pub attrs: Vec<Attr>, pub span: Span },
+}
+
+/// Single formal argument inside a `{ a, b ? default, ... }:` lambda pattern.
+@derive(Eq, Show)
+pub struct PatEntry {
+    pub name: str,
+    pub name_span: Span,
+    pub default: Option<ExprId>,
+    pub span: Span,
+}
+
+/// Destructuring attribute-set parameter pattern (`args@{ a, b ? 1, ... }` or `{ a }@args`).
+@derive(Eq, Show)
+pub struct Pattern {
+    pub entries: Vec<PatEntry>,
+    pub has_ellipsis: bool,
+    pub bind_name: Option<str>,
+    pub bind_span: Option<Span>,
+    pub bind_before: bool,
+    pub span: Span,
+}
+
+/// Formal parameter of a Nix `Lambda` expression.
+@derive(Eq, Show)
+pub enum Param {
+    Ident { pub name: str, pub span: Span },
+    Pattern { pub pat: Pattern },
+}
+
+/// Full typed Nix expression AST variants stored in `NixTree.nodes`.
+@derive(Eq, Show)
+pub enum ExprKind {
+    Ident { pub name: str },
+    CurPos,
+    Literal { pub lit: LiteralKind },
+    Str { pub multiline: bool, pub parts: Vec<StrPart> },
+    Path { pub kind: PathKind, pub parts: Vec<PathPart> },
+    Paren { pub expr: ExprId },
+    List { pub items: Vec<ExprId> },
+    AttrSet { pub is_rec: bool, pub entries: Vec<Entry> },
+    LetIn { pub entries: Vec<Entry>, pub body: ExprId },
+    LegacyLet { pub entries: Vec<Entry> },
+    With { pub env: ExprId, pub body: ExprId },
+    Assert { pub cond: ExprId, pub body: ExprId },
+    IfElse { pub cond: ExprId, pub then_branch: ExprId, pub else_branch: ExprId },
+    Lambda { pub param: Param, pub body: ExprId },
+    Apply { pub func: ExprId, pub arg: ExprId },
+    Select { pub target: ExprId, pub path: Attrpath, pub default_expr: Option<ExprId> },
+    HasAttr { pub target: ExprId, pub path: Attrpath },
+    UnaryOp { pub op: UnaryOpKind, pub expr: ExprId },
+    BinOp { pub op: BinOpKind, pub lhs: ExprId, pub rhs: ExprId },
+    Error { pub message: str },
+}
+
+/// A single arena-allocated AST node linked to its exact byte span and lossless token range.
+@derive(Eq, Show)
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub span: Span,
+    pub first_tok: u64,
+    pub last_tok: u64,
+}
+
+/// Lossless Nix syntax tree: original source, complete token stream (with trivia), and typed AST arena.
+pub struct NixTree {
+    pub src: str,
+    pub tokens: Vec<Token>,
+    pub nodes: Vec<ExprNode>,
+    pub root: ExprId,
+}
+
+/// Borrow an AST node by `ExprId` without cloning.
+pub fn NixTree.node(tree: NixTree, id: ExprId) -> Option<view ExprNode> {
+    tree.nodes.get_view(id.idx)
+}
+
+/// Borrow the root AST node without cloning.
+pub fn NixTree.root_node(tree: NixTree) -> Option<view ExprNode> {
+    tree.nodes.get_view(tree.root.idx)
+}
+
+/// Slice the exact source text for `span` in `tree`.
+pub fn NixTree.text(tree: NixTree, span: Span) -> view str {
+    if span.start <= span.end
+        && span.end <= tree.src.len()
+        && tree.src.is_char_boundary(span.start)
+        && tree.src.is_char_boundary(span.end)
+    {
+        tree.src[span.start..span.end]
+    } else {
+        ""
+    }
+}
+
+/// Reconstruct the exact original source byte-for-byte from the lossless token stream.
+pub fn NixTree.reconstruct(tree: NixTree) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tree.src.len())
+    for tok in tree.tokens {
+        out.push_str(tok.text(tree.src))
+    }
+    out.to_str() ?? ""
+}
+
+/// Collect all comment tokens (`# ...` and `/* ... */`) preserved in the lossless token stream.
+pub fn NixTree.comments(tree: NixTree) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for tok in tree.tokens {
+        if tok.kind == .Comment {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Resilient parse outcome containing the complete arena AST (`tree`) plus all recovered `errors`.
+pub struct ParseResult {
+    pub tree: NixTree,
+    pub errors: Vec<NixError>,
+}
+
+/// True iff parsing produced zero lexical or syntactic errors.
+pub fn ParseResult.is_ok(res: ParseResult) -> bool {
+    res.errors.is_empty()
+}
+
+/// Consume `res`, returning `NixTree` if error-free or failing with the first `NixError`.
+pub fn ParseResult.ok(move res: ParseResult) -> NixTree fails { NixError } {
+    if res.errors.len() > 0u64 {
+        fail res.errors[0u64].clone()
+    }
+    res.tree
+}
+
+/// Interpret Nix escape sequences for regular (`"..."`, `multiline == false`) or indented (`''...''`, `multiline == true`) strings.
+pub fn unescape_string(input: str, multiline: bool) -> str {
+    let n: u64 = input.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = input.byte(i)
+        if !multiline && b == 34u8 { // '"'
+            break
+        } else if !multiline && b == 92u8 { // '\\'
+            i += 1u64
+            if i >= n {
+                break
+            }
+            let nb: u8 = input.byte(i)
+            if nb == 110u8 { // 'n'
+                out.push_byte('\n')
+                i += 1u64
+            } else if nb == 114u8 { // 'r'
+                out.push_byte('\r')
+                i += 1u64
+            } else if nb == 116u8 { // 't'
+                out.push_byte('\t')
+                i += 1u64
+            } else {
+                let d: std.text.Decoded = std.text.decode_char_bounded(input, i, n)
+                let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+                out.push_str(input[i..i + step])
+                i += step
+            }
+        } else if multiline && b == 39u8 { // '\''
+            i += 1u64
+            if i >= n {
+                out.push_byte('\'')
+                break
+            }
+            if input.byte(i) == 39u8 { // "''"
+                i += 1u64
+                if i >= n {
+                    break
+                }
+                let nb: u8 = input.byte(i)
+                if nb == 39u8 { // "'''" -> "''"
+                    out.push_str("''")
+                    i += 1u64
+                } else if nb == 36u8 { // "''$" -> "$"
+                    out.push_byte('$')
+                    i += 1u64
+                } else if nb == 92u8 { // "''\"
+                    i += 1u64
+                    if i >= n {
+                        break
+                    }
+                    let esc: u8 = input.byte(i)
+                    if esc == 110u8 {
+                        out.push_byte('\n')
+                        i += 1u64
+                    } else if esc == 114u8 {
+                        out.push_byte('\r')
+                        i += 1u64
+                    } else if esc == 116u8 {
+                        out.push_byte('\t')
+                        i += 1u64
+                    } else {
+                        let d: std.text.Decoded = std.text.decode_char_bounded(input, i, n)
+                        let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+                        out.push_str(input[i..i + step])
+                        i += step
+                    }
+                } else {
+                    break
+                }
+            } else {
+                out.push_byte('\'')
+                let d: std.text.Decoded = std.text.decode_char_bounded(input, i, n)
+                let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+                out.push_str(input[i..i + step])
+                i += step
+            }
+        } else {
+            let d: std.text.Decoded = std.text.decode_char_bounded(input, i, n)
+            let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            out.push_str(input[i..i + step])
+            i += step
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_first_newline_after_spaces(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 10u8 {
+            return .Some(i)
+        }
+        if b != 32u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn strip_trailing_spaces_after_last_newline(s: str) -> view str {
+    let n: u64 = s.len()
+    let i: u64 = n
+    while i > 0u64 {
+        let b: u8 = s.byte(i - 1u64)
+        if b == 10u8 {
+            return s[0u64..i]
+        }
+        if b != 32u8 {
+            return s[0u64..n]
+        }
+        i -= 1u64
+    }
+    s[0u64..n]
+}
+
+/// Normalize a `Str` expression's parts (dedenting indented `''...''` strings and unescaping all parts)
+/// matching the official Nix specification and `rnix-parser`'s `ast::Str::normalized_parts`.
+pub fn normalize_str_parts(multiline: bool, parts: [StrPart]) -> Vec<NormalizedStrPart> {
+    if !multiline {
+        let out: Vec<NormalizedStrPart> = []
+        for p in parts {
+            match p {
+                .Literal { text, .. } => out.push(.Literal { text: unescape_string(text, false) }),
+                .Interpol { expr, .. } => out.push(.Interpol { expr }),
+            }
+        }
+        return out
+    }
+
+    let n_parts: u64 = parts.len()
+    if n_parts == 0u64 {
+        return []
+    }
+
+    let sentinel: u64 = std.u64.MAX
+    let min_indent: u64 = sentinel
+    let cur_indent: u64 = 0u64
+    let at_start_of_line: bool = true
+    let first_is_literal: bool = parts[0u64] is .Literal { .. }
+    let is_first_literal: bool = true
+
+    // Pass 1: compute minimal common leading-space indentation across non-empty lines.
+    for p in parts {
+        match p {
+            .Interpol { .. } => {
+                if at_start_of_line {
+                    at_start_of_line = false
+                    if cur_indent < min_indent {
+                        min_indent = cur_indent
+                    }
+                }
+            },
+            .Literal { text, .. } => {
+                let start_off: u64 = 0u64
+                if is_first_literal && first_is_literal {
+                    is_first_literal = false
+                    if find_first_newline_after_spaces(text) is .Some(nl) {
+                        start_off = nl + 1u64
+                    }
+                }
+                let j: u64 = start_off
+                let tlen: u64 = text.len()
+                while j < tlen {
+                    let b: u8 = text.byte(j)
+                    if at_start_of_line {
+                        if b == 32u8 {
+                            cur_indent += 1u64
+                        } else if b == 10u8 {
+                            cur_indent = 0u64
+                        } else {
+                            at_start_of_line = false
+                            if cur_indent < min_indent {
+                                min_indent = cur_indent
+                            }
+                        }
+                    } else if b == 10u8 {
+                        at_start_of_line = true
+                        cur_indent = 0u64
+                    }
+                    j += 1u64
+                }
+            },
+        }
+    }
+
+    let strip_indent: u64 = if min_indent == sentinel { 0u64 } else { min_indent }
+
+    // Pass 2: strip first whitespace-only line, `strip_indent` spaces per line, trailing spaces after last newline, and unescape.
+    let out: Vec<NormalizedStrPart> = []
+    let cur_dropped: u64 = 0u64
+    is_first_literal = true
+    at_start_of_line = true
+    let idx: u64 = 0u64
+    while idx < n_parts {
+        match parts[idx] {
+            .Interpol { expr, .. } => {
+                at_start_of_line = false
+                cur_dropped = 0u64
+                out.push(.Interpol { expr })
+            },
+            .Literal { text, .. } => {
+                let start_off: u64 = 0u64
+                let skip_empty: bool = false
+                if is_first_literal && first_is_literal {
+                    is_first_literal = false
+                    if find_first_newline_after_spaces(text) is .Some(nl) {
+                        start_off = nl + 1u64
+                        if start_off >= text.len() {
+                            skip_empty = true
+                        }
+                    }
+                }
+                if !skip_empty {
+                    let tlen: u64 = text.len()
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tlen - start_off)
+                    let j: u64 = start_off
+                    while j < tlen {
+                        let b: u8 = text.byte(j)
+                        if at_start_of_line {
+                            if b == 32u8 {
+                                if cur_dropped >= strip_indent {
+                                    buf.push_byte(32u8)
+                                }
+                                cur_dropped += 1u64
+                            } else if b == 10u8 {
+                                cur_dropped = 0u64
+                                buf.push_byte(10u8)
+                            } else {
+                                at_start_of_line = false
+                                cur_dropped = 0u64
+                                buf.push_byte(b)
+                            }
+                        } else {
+                            buf.push_byte(b)
+                            if b == 10u8 {
+                                at_start_of_line = true
+                            }
+                        }
+                        j += 1u64
+                    }
+                    let dedented: str = buf.to_str() ?? ""
+                    if idx + 1u64 == n_parts {
+                        let trimmed: view str = strip_trailing_spaces_after_last_newline(dedented)
+                        out.push(.Literal { text: unescape_string(trimmed, true) })
+                    } else {
+                        out.push(.Literal { text: unescape_string(dedented, true) })
+                    }
+                }
+            },
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// Apply the exact Nix indented-string (`'' ... ''`) indentation-stripping and unescaping algorithm
+/// to `raw` (either inner content or `''...''`-delimited source).
+pub fn dedent_indented_string(raw: str) -> str {
+    let inner: view str = if raw.len() >= 4u64 && raw.starts_with("''") && raw.ends_with("''") {
+        raw[2u64..raw.len() - 2u64]
+    } else {
+        raw[0u64..raw.len()]
+    }
+    let parts: Vec<StrPart> = [.Literal { text: inner.to_owned(), span: Span.new(0u64, inner.len()) }]
+    let norm: Vec<NormalizedStrPart> = normalize_str_parts(true, parts)
+    if norm.is_empty() {
+        return ""
+    }
+    match norm[0u64] {
+        .Literal { text } => text.clone(),
+        .Interpol { .. } => "",
+    }
+}
+
+/// Normalize the parts of a `Str` node inside `tree`. Returns an empty `Vec` if `id` is not a `Str`.
+pub fn NixTree.normalized_str_parts(tree: NixTree, id: ExprId) -> Vec<NormalizedStrPart> {
+    let .Some(node) = tree.node(id) else { return [] }
+    match node.kind {
+        .Str { multiline, parts } => normalize_str_parts(multiline, parts),
+        _ => [],
+    }
+}
+
+/// Return the static string value of a `Str` node if it contains no interpolations, else `.None`.
+pub fn NixTree.static_str_value(tree: NixTree, id: ExprId) -> Option<str> {
+    let .Some(node) = tree.node(id) else { return .None }
+    match node.kind {
+        .Str { multiline, parts } => {
+            for p in parts {
+                if p is .Interpol { .. } {
+                    return .None
+                }
+            }
+            let norm: Vec<NormalizedStrPart> = normalize_str_parts(multiline, parts)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for np in norm {
+                match np {
+                    .Literal { text } => buf.push_str(text),
+                    .Interpol { .. } => return .None,
+                }
+            }
+            .Some(buf.to_str() ?? "")
+        },
+        _ => .None,
+    }
+}
+
+// --- Structural AST Equivalence (ignoring source spans and trivia) ---
+
+priv fn unwrap_paren(tree: NixTree, id: ExprId, depth: u64) -> ExprId {
+    if depth >= MAX_DEPTH {
+        return id
+    }
+    let .Some(n) = tree.node(id) else { return id }
+    match n.kind {
+        .Paren { expr } => unwrap_paren(tree, expr, depth + 1u64),
+        _ => id,
+    }
+}
+
+priv fn attr_equiv(a: NixTree, aa: Attr, b: NixTree, ba: Attr, depth: u64) -> bool {
+    match (aa.kind, ba.kind) {
+        (.Ident { name: n1 }, .Ident { name: n2 }) => n1 == n2,
+        (.Str { expr: e1 }, .Str { expr: e2 }) => expr_equiv_rec(a, e1, b, e2, depth + 1u64),
+        (.Dynamic { expr: e1 }, .Dynamic { expr: e2 }) => expr_equiv_rec(a, e1, b, e2, depth + 1u64),
+        _ => false,
+    }
+}
+
+priv fn attrpath_equiv(a: NixTree, ap: Attrpath, b: NixTree, bp: Attrpath, depth: u64) -> bool {
+    if ap.attrs.len() != bp.attrs.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ap.attrs.len() {
+        if !attr_equiv(a, ap.attrs[i], b, bp.attrs[i], depth) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn entries_equiv(a: NixTree, ae: [Entry], b: NixTree, be: [Entry], depth: u64) -> bool {
+    if ae.len() != be.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ae.len() {
+        let ok: bool = match (ae[i], be[i]) {
+            (.AttrpathValue { path: p1, value: v1, .. }, .AttrpathValue { path: p2, value: v2, .. }) => {
+                attrpath_equiv(a, p1, b, p2, depth) && expr_equiv_rec(a, v1, b, v2, depth + 1u64)
+            },
+            (.Inherit { from: f1, attrs: a1, .. }, .Inherit { from: f2, attrs: a2, .. }) => {
+                let from_ok: bool = match (f1, f2) {
+                    (.None, .None) => true,
+                    (.Some(e1), .Some(e2)) => expr_equiv_rec(a, e1, b, e2, depth + 1u64),
+                    _ => false,
+                }
+                if !from_ok || a1.len() != a2.len() {
+                    false
+                } else {
+                    let j: u64 = 0u64
+                    let all_ok: bool = true
+                    while j < a1.len() {
+                        if !attr_equiv(a, a1[j], b, a2[j], depth) {
+                            all_ok = false
+                            break
+                        }
+                        j += 1u64
+                    }
+                    all_ok
+                }
+            },
+            _ => false,
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn param_equiv(a: NixTree, ap: Param, b: NixTree, bp: Param, depth: u64) -> bool {
+    match (ap, bp) {
+        (.Ident { name: n1, .. }, .Ident { name: n2, .. }) => n1 == n2,
+        (.Pattern { pat: p1 }, .Pattern { pat: p2 }) => {
+            if p1.has_ellipsis != p2.has_ellipsis
+                || p1.bind_name != p2.bind_name
+                || p1.bind_before != p2.bind_before
+                || p1.entries.len() != p2.entries.len()
+            {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < p1.entries.len() {
+                let e1: view PatEntry = p1.entries[i]
+                let e2: view PatEntry = p2.entries[i]
+                if e1.name != e2.name {
+                    return false
+                }
+                let def_ok: bool = match (e1.default, e2.default) {
+                    (.None, .None) => true,
+                    (.Some(d1), .Some(d2)) => expr_equiv_rec(a, d1, b, d2, depth + 1u64),
+                    _ => false,
+                }
+                if !def_ok {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_equiv_rec(a: NixTree, aid_in: ExprId, b: NixTree, bid_in: ExprId, depth: u64) -> bool {
+    if depth > MAX_DEPTH + 16u64 {
+        return false
+    }
+    let aid: ExprId = unwrap_paren(a, aid_in, 0u64)
+    let bid: ExprId = unwrap_paren(b, bid_in, 0u64)
+    let .Some(an) = a.node(aid) else { return false }
+    let .Some(bn) = b.node(bid) else { return false }
+    match (an.kind, bn.kind) {
+        (.Ident { name: n1 }, .Ident { name: n2 }) => n1 == n2,
+        (.CurPos, .CurPos) => true,
+        (.Literal { lit: l1 }, .Literal { lit: l2 }) => l1 == l2,
+        (.Str { multiline: m1, parts: p1 }, .Str { multiline: m2, parts: p2 }) => {
+            if m1 != m2 || p1.len() != p2.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < p1.len() {
+                let ok: bool = match (p1[i], p2[i]) {
+                    (.Literal { text: t1, .. }, .Literal { text: t2, .. }) => t1 == t2,
+                    (.Interpol { expr: e1, .. }, .Interpol { expr: e2, .. }) => expr_equiv_rec(a, e1, b, e2, depth + 1u64),
+                    _ => false,
+                }
+                if !ok {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Path { kind: k1, parts: p1 }, .Path { kind: k2, parts: p2 }) => {
+            if k1 != k2 || p1.len() != p2.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < p1.len() {
+                let ok: bool = match (p1[i], p2[i]) {
+                    (.Literal { text: t1, .. }, .Literal { text: t2, .. }) => t1 == t2,
+                    (.Interpol { expr: e1, .. }, .Interpol { expr: e2, .. }) => expr_equiv_rec(a, e1, b, e2, depth + 1u64),
+                    _ => false,
+                }
+                if !ok {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.List { items: l1 }, .List { items: l2 }) => {
+            if l1.len() != l2.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < l1.len() {
+                if !expr_equiv_rec(a, l1[i], b, l2[i], depth + 1u64) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.AttrSet { is_rec: r1, entries: e1 }, .AttrSet { is_rec: r2, entries: e2 }) => {
+            r1 == r2 && entries_equiv(a, e1, b, e2, depth)
+        },
+        (.LetIn { entries: e1, body: b1 }, .LetIn { entries: e2, body: b2 }) => {
+            entries_equiv(a, e1, b, e2, depth) && expr_equiv_rec(a, b1, b, b2, depth + 1u64)
+        },
+        (.LegacyLet { entries: e1 }, .LegacyLet { entries: e2 }) => {
+            entries_equiv(a, e1, b, e2, depth)
+        },
+        (.With { env: e1, body: b1 }, .With { env: e2, body: b2 }) => {
+            expr_equiv_rec(a, e1, b, e2, depth + 1u64) && expr_equiv_rec(a, b1, b, b2, depth + 1u64)
+        },
+        (.Assert { cond: c1, body: b1 }, .Assert { cond: c2, body: b2 }) => {
+            expr_equiv_rec(a, c1, b, c2, depth + 1u64) && expr_equiv_rec(a, b1, b, b2, depth + 1u64)
+        },
+        (.IfElse { cond: c1, then_branch: t1, else_branch: e1 }, .IfElse { cond: c2, then_branch: t2, else_branch: e2 }) => {
+            expr_equiv_rec(a, c1, b, c2, depth + 1u64)
+                && expr_equiv_rec(a, t1, b, t2, depth + 1u64)
+                && expr_equiv_rec(a, e1, b, e2, depth + 1u64)
+        },
+        (.Lambda { param: p1, body: b1 }, .Lambda { param: p2, body: b2 }) => {
+            param_equiv(a, p1, b, p2, depth) && expr_equiv_rec(a, b1, b, b2, depth + 1u64)
+        },
+        (.Apply { func: f1, arg: a1 }, .Apply { func: f2, arg: a2 }) => {
+            expr_equiv_rec(a, f1, b, f2, depth + 1u64) && expr_equiv_rec(a, a1, b, a2, depth + 1u64)
+        },
+        (.Select { target: t1, path: p1, default_expr: d1 }, .Select { target: t2, path: p2, default_expr: d2 }) => {
+            let def_ok: bool = match (d1, d2) {
+                (.None, .None) => true,
+                (.Some(x1), .Some(x2)) => expr_equiv_rec(a, x1, b, x2, depth + 1u64),
+                _ => false,
+            }
+            expr_equiv_rec(a, t1, b, t2, depth + 1u64) && attrpath_equiv(a, p1, b, p2, depth) && def_ok
+        },
+        (.HasAttr { target: t1, path: p1 }, .HasAttr { target: t2, path: p2 }) => {
+            expr_equiv_rec(a, t1, b, t2, depth + 1u64) && attrpath_equiv(a, p1, b, p2, depth)
+        },
+        (.UnaryOp { op: o1, expr: e1 }, .UnaryOp { op: o2, expr: e2 }) => {
+            o1 == o2 && expr_equiv_rec(a, e1, b, e2, depth + 1u64)
+        },
+        (.BinOp { op: o1, lhs: l1, rhs: r1 }, .BinOp { op: o2, lhs: l2, rhs: r2 }) => {
+            o1 == o2 && expr_equiv_rec(a, l1, b, l2, depth + 1u64) && expr_equiv_rec(a, r1, b, r2, depth + 1u64)
+        },
+        (.Error { .. }, .Error { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Compare two `NixTree` ASTs for structural equivalence, ignoring spans, comments, whitespace, and redundant parentheses.
+pub fn ast_equiv(a: NixTree, b: NixTree) -> bool {
+    expr_equiv_rec(a, a.root, b, b.root, 0u64)
+}

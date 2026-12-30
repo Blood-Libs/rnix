@@ -1,0 +1,9 @@
+/// Pure Blood Nix Expression Language lexer, lossless arena AST parser,
+/// canonical formatter, JSON exporter, and static linter (port of NixOS/rnix-parser).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rnix"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

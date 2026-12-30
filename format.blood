@@ -1,0 +1,864 @@
+/// Canonical Nix expression formatter (round-trip AST-equivalent) and RFC 8259 JSON AST exporter.
+namespace rnix
+
+/// Formatting options for `format_with_options`.
+@derive(Copy, Eq, Show)
+pub struct FormatOptions {
+    pub indent_width: u64,
+}
+
+/// Default formatting options (2-space indentation).
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions { indent_width: 2u64 }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64, width: u64) {
+    let total: u64 = level * width
+    let i: u64 = 0u64
+    while i < total {
+        out.push_byte(32u8)
+        i += 1u64
+    }
+}
+
+priv fn is_bare_attr_ident(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    if name == "or" {
+        return true
+    }
+    // Keywords other than `or` cannot appear bare in an attrpath.
+    if name == "assert"
+        || name == "else"
+        || name == "if"
+        || name == "in"
+        || name == "inherit"
+        || name == "let"
+        || name == "rec"
+        || name == "then"
+        || name == "with"
+    {
+        return false
+    }
+    let b0: u8 = name.byte(0u64)
+    if !((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 39u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_quoted_nix_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 { // '"'
+            out.push_str("\\\"")
+        } else if b == 92u8 { // '\\'
+            out.push_str("\\\\")
+        } else if b == 10u8 { // '\n'
+            out.push_str("\\n")
+        } else if b == 13u8 { // '\r'
+            out.push_str("\\r")
+        } else if b == 9u8 { // '\t'
+            out.push_str("\\t")
+        } else if b == 36u8 && i + 1u64 < n && s.byte(i + 1u64) == 123u8 { // "${"
+            out.push_str("\\$")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn expr_prec(tree: NixTree, id: ExprId) -> u64 {
+    let .Some(n) = tree.node(id) else { return 17u64 }
+    match n.kind {
+        .Lambda { .. } | .LetIn { .. } | .With { .. } | .Assert { .. } | .IfElse { .. } => 0u64,
+        .BinOp { op, .. } => op.prec(),
+        .UnaryOp { op, .. } => match op {
+            .Invert => 9u64,
+            .Negate => 14u64,
+        },
+        .HasAttr { .. } => 13u64,
+        .Apply { .. } => 15u64,
+        .Select { .. } => 16u64,
+        .LegacyLet { .. } => 16u64,
+        .Ident { .. }
+        | .CurPos
+        | .Literal { .. }
+        | .Str { .. }
+        | .Path { .. }
+        | .Paren { .. }
+        | .List { .. }
+        | .AttrSet { .. }
+        | .Error { .. } => 17u64,
+    }
+}
+
+priv fn is_legacy_let(tree: NixTree, id: ExprId) -> bool {
+    let .Some(n) = tree.node(id) else { return false }
+    n.kind is .LegacyLet { .. }
+}
+
+priv fn is_or_ident(tree: NixTree, id: ExprId) -> bool {
+    let .Some(n) = tree.node(id) else { return false }
+    match n.kind {
+        .Ident { name } => name == "or",
+        _ => false,
+    }
+}
+
+priv fn is_apply_expr(tree: NixTree, id: ExprId) -> bool {
+    let .Some(n) = tree.node(id) else { return false }
+    n.kind is .Apply { .. }
+}
+
+priv fn is_select_expr(tree: NixTree, id: ExprId) -> bool {
+    let .Some(n) = tree.node(id) else { return false }
+    n.kind is .Select { .. }
+}
+
+priv fn is_paren_expr(tree: NixTree, id: ExprId) -> bool {
+    let .Some(n) = tree.node(id) else { return false }
+    n.kind is .Paren { .. }
+}
+
+priv fn fmt_attr(tree: NixTree, a: Attr, mut out: std.bytes.Bytes, level: u64, opts: FormatOptions, depth: u64) {
+    match a.kind {
+        .Ident { name } => {
+            if is_bare_attr_ident(name) {
+                out.push_str(name)
+            } else {
+                push_quoted_nix_str(mut out, name)
+            }
+        },
+        .Str { expr } => fmt_expr_rec(tree, expr, mut out, level, opts, depth + 1u64),
+        .Dynamic { expr } => {
+            out.push_str("$${")
+            fmt_expr_rec(tree, expr, mut out, level, opts, depth + 1u64)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn fmt_attrpath(tree: NixTree, path: Attrpath, mut out: std.bytes.Bytes, level: u64, opts: FormatOptions, depth: u64) {
+    let i: u64 = 0u64
+    while i < path.attrs.len() {
+        if i > 0u64 {
+            out.push_byte('.')
+        }
+        fmt_attr(tree, path.attrs[i], mut out, level, opts, depth)
+        i += 1u64
+    }
+}
+
+priv fn fmt_entries(tree: NixTree, entries: [Entry], mut out: std.bytes.Bytes, level: u64, opts: FormatOptions, depth: u64) {
+    for entry in entries {
+        push_indent(mut out, level, opts.indent_width)
+        match entry {
+            .AttrpathValue { path, value, .. } => {
+                fmt_attrpath(tree, path, mut out, level, opts, depth)
+                out.push_str(" = ")
+                fmt_expr_rec(tree, value, mut out, level, opts, depth + 1u64)
+                out.push_str(";\n")
+            },
+            .Inherit { from, attrs, .. } => {
+                out.push_str("inherit")
+                if from is .Some(fe) {
+                    out.push_str(" (")
+                    fmt_expr_rec(tree, fe, mut out, level, opts, depth + 1u64)
+                    out.push_byte(')')
+                }
+                for a in attrs {
+                    out.push_byte(' ')
+                    fmt_attr(tree, a, mut out, level, opts, depth)
+                }
+                out.push_str(";\n")
+            },
+        }
+    }
+}
+
+priv fn fmt_child_paren(
+    tree: NixTree,
+    id: ExprId,
+    need_paren: bool,
+    mut out: std.bytes.Bytes,
+    level: u64,
+    opts: FormatOptions,
+    depth: u64,
+) {
+    if need_paren && !is_paren_expr(tree, id) {
+        out.push_byte('(')
+        fmt_expr_rec(tree, id, mut out, level, opts, depth + 1u64)
+        out.push_byte(')')
+    } else {
+        fmt_expr_rec(tree, id, mut out, level, opts, depth + 1u64)
+    }
+}
+
+priv fn fmt_expr_rec(
+    tree: NixTree,
+    id: ExprId,
+    mut out: std.bytes.Bytes,
+    level: u64,
+    opts: FormatOptions,
+    depth: u64,
+) {
+    if depth > MAX_DEPTH + 16u64 {
+        out.push_str("null")
+        return
+    }
+    let .Some(node) = tree.node(id) else {
+        out.push_str("null")
+        return
+    }
+    match node.kind {
+        .Ident { name } => out.push_str(name),
+        .CurPos => out.push_str("__curPos"),
+        .Literal { lit } => match lit {
+            .Int { raw, .. } => out.push_str(raw),
+            .Float { raw } => out.push_str(raw),
+            .Uri { raw } => out.push_str(raw),
+        },
+        .Str { multiline, parts } => {
+            if multiline {
+                out.push_str("''")
+            } else {
+                out.push_byte('"')
+            }
+            for part in parts {
+                match part {
+                    .Literal { text, .. } => out.push_str(text),
+                    .Interpol { expr, .. } => {
+                        out.push_str("$${")
+                        fmt_expr_rec(tree, expr, mut out, level, opts, depth + 1u64)
+                        out.push_byte('}')
+                    },
+                }
+            }
+            if multiline {
+                out.push_str("''")
+            } else {
+                out.push_byte('"')
+            }
+        },
+        .Path { parts, .. } => {
+            for part in parts {
+                match part {
+                    .Literal { text, .. } => out.push_str(text),
+                    .Interpol { expr, .. } => {
+                        out.push_str("$${")
+                        fmt_expr_rec(tree, expr, mut out, level, opts, depth + 1u64)
+                        out.push_byte('}')
+                    },
+                }
+            }
+        },
+        .Paren { expr } => {
+            out.push_byte('(')
+            fmt_expr_rec(tree, expr, mut out, level, opts, depth + 1u64)
+            out.push_byte(')')
+        },
+        .List { items } => {
+            if items.is_empty() {
+                out.push_str("[ ]")
+            } else {
+                out.push_str("[ ")
+                let i: u64 = 0u64
+                while i < items.len() {
+                    if i > 0u64 {
+                        out.push_byte(' ')
+                    }
+                    let item: ExprId = items[i]
+                    let ip: u64 = expr_prec(tree, item)
+                    let wrap: bool = ip < 16u64 || is_legacy_let(tree, item) || is_or_ident(tree, item)
+                    fmt_child_paren(tree, item, wrap, mut out, level, opts, depth)
+                    i += 1u64
+                }
+                out.push_str(" ]")
+            }
+        },
+        .AttrSet { is_rec, entries } => {
+            if is_rec {
+                out.push_str("rec ")
+            }
+            if entries.is_empty() {
+                out.push_str("{ }")
+            } else {
+                out.push_str("{\n")
+                fmt_entries(tree, entries, mut out, level + 1u64, opts, depth + 1u64)
+                push_indent(mut out, level, opts.indent_width)
+                out.push_byte('}')
+            }
+        },
+        .LetIn { entries, body } => {
+            out.push_str("let\n")
+            fmt_entries(tree, entries, mut out, level + 1u64, opts, depth + 1u64)
+            push_indent(mut out, level, opts.indent_width)
+            out.push_str("in\n")
+            push_indent(mut out, level, opts.indent_width)
+            fmt_expr_rec(tree, body, mut out, level, opts, depth + 1u64)
+        },
+        .LegacyLet { entries } => {
+            if entries.is_empty() {
+                out.push_str("let { }")
+            } else {
+                out.push_str("let {\n")
+                fmt_entries(tree, entries, mut out, level + 1u64, opts, depth + 1u64)
+                push_indent(mut out, level, opts.indent_width)
+                out.push_byte('}')
+            }
+        },
+        .With { env, body } => {
+            out.push_str("with ")
+            fmt_expr_rec(tree, env, mut out, level, opts, depth + 1u64)
+            out.push_str("; ")
+            fmt_expr_rec(tree, body, mut out, level, opts, depth + 1u64)
+        },
+        .Assert { cond, body } => {
+            out.push_str("assert ")
+            fmt_expr_rec(tree, cond, mut out, level, opts, depth + 1u64)
+            out.push_str("; ")
+            fmt_expr_rec(tree, body, mut out, level, opts, depth + 1u64)
+        },
+        .IfElse { cond, then_branch, else_branch } => {
+            out.push_str("if ")
+            fmt_expr_rec(tree, cond, mut out, level, opts, depth + 1u64)
+            out.push_str(" then ")
+            fmt_expr_rec(tree, then_branch, mut out, level, opts, depth + 1u64)
+            out.push_str(" else ")
+            fmt_expr_rec(tree, else_branch, mut out, level, opts, depth + 1u64)
+        },
+        .Lambda { param, body } => {
+            match param {
+                .Ident { name, .. } => {
+                    out.push_str(name)
+                    out.push_str(": ")
+                },
+                .Pattern { pat } => {
+                    if pat.bind_before {
+                        if pat.bind_name is .Some(bn) {
+                            out.push_str(bn)
+                            out.push_str(" @ ")
+                        }
+                    }
+                    if pat.entries.is_empty() && !pat.has_ellipsis {
+                        out.push_str("{ }")
+                    } else {
+                        out.push_str("{ ")
+                        let i: u64 = 0u64
+                        while i < pat.entries.len() {
+                            if i > 0u64 {
+                                out.push_str(", ")
+                            }
+                            let pe: view PatEntry = pat.entries[i]
+                            out.push_str(pe.name)
+                            if pe.default is .Some(def) {
+                                out.push_str(" ? ")
+                                fmt_expr_rec(tree, def, mut out, level, opts, depth + 1u64)
+                            }
+                            i += 1u64
+                        }
+                        if pat.has_ellipsis {
+                            if !pat.entries.is_empty() {
+                                out.push_str(", ")
+                            }
+                            out.push_str("...")
+                        }
+                        out.push_str(" }")
+                    }
+                    if !pat.bind_before {
+                        if pat.bind_name is .Some(bn) {
+                            out.push_str(" @ ")
+                            out.push_str(bn)
+                        }
+                    }
+                    out.push_str(": ")
+                },
+            }
+            fmt_expr_rec(tree, body, mut out, level, opts, depth + 1u64)
+        },
+        .Apply { func, arg } => {
+            let arg_is_or: bool = is_or_ident(tree, arg)
+            let fp: u64 = expr_prec(tree, func)
+            // If applying `or` as an identifier directly onto another `Apply`, wrap `func` so `or` binds to `func`, not `func.arg`.
+            let wrap_func: bool = fp < 15u64
+                || is_legacy_let(tree, func)
+                || (arg_is_or && (is_apply_expr(tree, func) || is_select_expr(tree, func)))
+            fmt_child_paren(tree, func, wrap_func, mut out, level, opts, depth)
+            out.push_byte(' ')
+            if arg_is_or {
+                out.push_str("or")
+            } else {
+                let ap: u64 = expr_prec(tree, arg)
+                let wrap_arg: bool = ap < 16u64 || is_legacy_let(tree, arg)
+                fmt_child_paren(tree, arg, wrap_arg, mut out, level, opts, depth)
+            }
+        },
+        .Select { target, path, default_expr } => {
+            let tp: u64 = expr_prec(tree, target)
+            let wrap_target: bool = tp < 17u64 || is_legacy_let(tree, target)
+            fmt_child_paren(tree, target, wrap_target, mut out, level, opts, depth)
+            out.push_byte('.')
+            fmt_attrpath(tree, path, mut out, level, opts, depth)
+            if default_expr is .Some(def) {
+                out.push_str(" or ")
+                let dp: u64 = expr_prec(tree, def)
+                let wrap_def: bool = dp < 16u64 || is_legacy_let(tree, def) || is_or_ident(tree, def)
+                fmt_child_paren(tree, def, wrap_def, mut out, level, opts, depth)
+            }
+        },
+        .HasAttr { target, path } => {
+            let tp: u64 = expr_prec(tree, target)
+            let wrap_target: bool = tp < 13u64
+            fmt_child_paren(tree, target, wrap_target, mut out, level, opts, depth)
+            out.push_str(" ? ")
+            fmt_attrpath(tree, path, mut out, level, opts, depth)
+        },
+        .UnaryOp { op, expr } => {
+            out.push_str(op.symbol())
+            let ep: u64 = expr_prec(tree, expr)
+            let need_paren: bool = match op {
+                .Negate => ep < 14u64,
+                .Invert => ep < 9u64,
+            }
+            // Avoid merging `--` visually when nested negate occurs without parens, though both lex as Sub Sub.
+            if !need_paren && op == .Negate {
+                if tree.node(expr) is .Some(en) {
+                    if en.kind is .UnaryOp { op: .Negate, .. } {
+                        out.push_byte(' ')
+                    }
+                }
+            }
+            fmt_child_paren(tree, expr, need_paren, mut out, level, opts, depth)
+        },
+        .BinOp { op, lhs, rhs } => {
+            let p: u64 = op.prec()
+            let lp: u64 = expr_prec(tree, lhs)
+            let rp: u64 = expr_prec(tree, rhs)
+            let wrap_lhs: bool = if op.is_right_assoc() || op.is_non_assoc() {
+                lp <= p
+            } else {
+                lp < p
+            }
+            let wrap_rhs: bool = if op.is_right_assoc() {
+                rp < p
+            } else {
+                rp <= p
+            }
+            fmt_child_paren(tree, lhs, wrap_lhs, mut out, level, opts, depth)
+            out.push_byte(' ')
+            out.push_str(op.symbol())
+            out.push_byte(' ')
+            fmt_child_paren(tree, rhs, wrap_rhs, mut out, level, opts, depth)
+        },
+        .Error { .. } => {
+            let raw: view str = tree.text(node.span)
+            if raw.len() > 0u64 {
+                out.push_str(raw)
+            } else {
+                out.push_str("null")
+            }
+        },
+    }
+}
+
+/// Format an expression node inside `tree` using explicit `FormatOptions`.
+pub fn format_expr(tree: NixTree, id: ExprId, opts: FormatOptions) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tree.src.len() + 32u64)
+    fmt_expr_rec(tree, id, mut out, 0u64, opts, 0u64)
+    out.to_str() ?? ""
+}
+
+/// Format a parsed `NixTree` into canonical Nix source using custom `FormatOptions`.
+pub fn format_with_options(tree: NixTree, opts: FormatOptions) -> str {
+    format_expr(tree, tree.root, opts)
+}
+
+/// Format a parsed `NixTree` into canonical Nix source with default 2-space indentation.
+pub fn format_nix(tree: NixTree) -> str {
+    format_expr(tree, tree.root, FormatOptions.default())
+}
+
+// --- JSON AST Export (`std.json.Writer`) ---
+
+priv fn write_span_json(mut w: std.json.Writer, sp: Span) {
+    w.begin_object()
+    w.field_u64("start", sp.start)
+    w.field_u64("end", sp.end)
+    w.end_object()
+}
+
+priv fn write_attr_json(tree: NixTree, a: Attr, mut w: std.json.Writer, depth: u64) {
+    w.begin_object()
+    match a.kind {
+        .Ident { name } => {
+            w.field_str("kind", "Ident")
+            w.field_str("name", name)
+        },
+        .Str { expr } => {
+            w.field_str("kind", "Str")
+            w.key("expr")
+            write_expr_json(tree, expr, mut w, depth + 1u64)
+        },
+        .Dynamic { expr } => {
+            w.field_str("kind", "Dynamic")
+            w.key("expr")
+            write_expr_json(tree, expr, mut w, depth + 1u64)
+        },
+    }
+    w.key("span")
+    write_span_json(mut w, a.span)
+    w.end_object()
+}
+
+priv fn write_attrpath_json(tree: NixTree, path: Attrpath, mut w: std.json.Writer, depth: u64) {
+    w.begin_array()
+    for a in path.attrs {
+        write_attr_json(tree, a, mut w, depth)
+    }
+    w.end_array()
+}
+
+priv fn write_entries_json(tree: NixTree, entries: [Entry], mut w: std.json.Writer, depth: u64) {
+    w.begin_array()
+    for entry in entries {
+        w.begin_object()
+        match entry {
+            .AttrpathValue { path, value, span } => {
+                w.field_str("kind", "AttrpathValue")
+                w.key("attrpath")
+                write_attrpath_json(tree, path, mut w, depth)
+                w.key("value")
+                write_expr_json(tree, value, mut w, depth + 1u64)
+                w.key("span")
+                write_span_json(mut w, span)
+            },
+            .Inherit { from, attrs, span } => {
+                w.field_str("kind", "Inherit")
+                w.key("from")
+                match from {
+                    .Some(fe) => write_expr_json(tree, fe, mut w, depth + 1u64),
+                    .None => w.null(),
+                }
+                w.key("attrs")
+                w.begin_array()
+                for a in attrs {
+                    write_attr_json(tree, a, mut w, depth)
+                }
+                w.end_array()
+                w.key("span")
+                write_span_json(mut w, span)
+            },
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_param_json(tree: NixTree, param: Param, mut w: std.json.Writer, depth: u64) {
+    w.begin_object()
+    match param {
+        .Ident { name, span } => {
+            w.field_str("kind", "IdentParam")
+            w.field_str("name", name)
+            w.key("span")
+            write_span_json(mut w, span)
+        },
+        .Pattern { pat } => {
+            w.field_str("kind", "Pattern")
+            w.field_bool("has_ellipsis", pat.has_ellipsis)
+            w.field_bool("bind_before", pat.bind_before)
+            w.key("bind_name")
+            match pat.bind_name {
+                .Some(bn) => w.str(bn),
+                .None => w.null(),
+            }
+            w.key("entries")
+            w.begin_array()
+            for pe in pat.entries {
+                w.begin_object()
+                w.field_str("name", pe.name)
+                w.key("default")
+                match pe.default {
+                    .Some(d) => write_expr_json(tree, d, mut w, depth + 1u64),
+                    .None => w.null(),
+                }
+                w.key("span")
+                write_span_json(mut w, pe.span)
+                w.end_object()
+            }
+            w.end_array()
+            w.key("span")
+            write_span_json(mut w, pat.span)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_expr_json(tree: NixTree, id: ExprId, mut w: std.json.Writer, depth: u64) {
+    if depth > MAX_DEPTH + 16u64 {
+        w.begin_object()
+        w.field_str("kind", "DepthTruncated")
+        w.end_object()
+        return
+    }
+    let .Some(node) = tree.node(id) else {
+        w.null()
+        return
+    }
+    w.begin_object()
+    match node.kind {
+        .Ident { name } => {
+            w.field_str("kind", "Ident")
+            w.field_str("name", name)
+        },
+        .CurPos => {
+            w.field_str("kind", "CurPos")
+        },
+        .Literal { lit } => {
+            w.field_str("kind", "Literal")
+            match lit {
+                .Int { raw, value } => {
+                    w.field_str("literal_kind", "Int")
+                    w.field_str("raw", raw)
+                    w.key("value")
+                    match value {
+                        .Some(v) => w.i64(v),
+                        .None => w.null(),
+                    }
+                },
+                .Float { raw } => {
+                    w.field_str("literal_kind", "Float")
+                    w.field_str("raw", raw)
+                    w.key("value")
+                    match parse_nix_float(raw) {
+                        .Some(fv) => w.f64(fv),
+                        .None => w.null(),
+                    }
+                },
+                .Uri { raw } => {
+                    w.field_str("literal_kind", "Uri")
+                    w.field_str("raw", raw)
+                },
+            }
+        },
+        .Str { multiline, parts } => {
+            w.field_str("kind", "Str")
+            w.field_bool("multiline", multiline)
+            w.key("parts")
+            w.begin_array()
+            for part in parts {
+                w.begin_object()
+                match part {
+                    .Literal { text, span } => {
+                        w.field_str("kind", "Literal")
+                        w.field_str("text", text)
+                        w.key("span")
+                        write_span_json(mut w, span)
+                    },
+                    .Interpol { expr, span } => {
+                        w.field_str("kind", "Interpol")
+                        w.key("expr")
+                        write_expr_json(tree, expr, mut w, depth + 1u64)
+                        w.key("span")
+                        write_span_json(mut w, span)
+                    },
+                }
+                w.end_object()
+            }
+            w.end_array()
+        },
+        .Path { kind, parts } => {
+            w.field_str("kind", "Path")
+            w.field_str("path_kind", kind.name())
+            w.key("parts")
+            w.begin_array()
+            for part in parts {
+                w.begin_object()
+                match part {
+                    .Literal { text, span } => {
+                        w.field_str("kind", "Literal")
+                        w.field_str("text", text)
+                        w.key("span")
+                        write_span_json(mut w, span)
+                    },
+                    .Interpol { expr, span } => {
+                        w.field_str("kind", "Interpol")
+                        w.key("expr")
+                        write_expr_json(tree, expr, mut w, depth + 1u64)
+                        w.key("span")
+                        write_span_json(mut w, span)
+                    },
+                }
+                w.end_object()
+            }
+            w.end_array()
+        },
+        .Paren { expr } => {
+            w.field_str("kind", "Paren")
+            w.key("expr")
+            write_expr_json(tree, expr, mut w, depth + 1u64)
+        },
+        .List { items } => {
+            w.field_str("kind", "List")
+            w.key("items")
+            w.begin_array()
+            for item in items {
+                write_expr_json(tree, item, mut w, depth + 1u64)
+            }
+            w.end_array()
+        },
+        .AttrSet { is_rec, entries } => {
+            w.field_str("kind", "AttrSet")
+            w.field_bool("rec", is_rec)
+            w.key("entries")
+            write_entries_json(tree, entries, mut w, depth)
+        },
+        .LetIn { entries, body } => {
+            w.field_str("kind", "LetIn")
+            w.key("entries")
+            write_entries_json(tree, entries, mut w, depth)
+            w.key("body")
+            write_expr_json(tree, body, mut w, depth + 1u64)
+        },
+        .LegacyLet { entries } => {
+            w.field_str("kind", "LegacyLet")
+            w.key("entries")
+            write_entries_json(tree, entries, mut w, depth)
+        },
+        .With { env, body } => {
+            w.field_str("kind", "With")
+            w.key("env")
+            write_expr_json(tree, env, mut w, depth + 1u64)
+            w.key("body")
+            write_expr_json(tree, body, mut w, depth + 1u64)
+        },
+        .Assert { cond, body } => {
+            w.field_str("kind", "Assert")
+            w.key("cond")
+            write_expr_json(tree, cond, mut w, depth + 1u64)
+            w.key("body")
+            write_expr_json(tree, body, mut w, depth + 1u64)
+        },
+        .IfElse { cond, then_branch, else_branch } => {
+            w.field_str("kind", "IfElse")
+            w.key("cond")
+            write_expr_json(tree, cond, mut w, depth + 1u64)
+            w.key("then")
+            write_expr_json(tree, then_branch, mut w, depth + 1u64)
+            w.key("else")
+            write_expr_json(tree, else_branch, mut w, depth + 1u64)
+        },
+        .Lambda { param, body } => {
+            w.field_str("kind", "Lambda")
+            w.key("param")
+            write_param_json(tree, param, mut w, depth)
+            w.key("body")
+            write_expr_json(tree, body, mut w, depth + 1u64)
+        },
+        .Apply { func, arg } => {
+            w.field_str("kind", "Apply")
+            w.key("func")
+            write_expr_json(tree, func, mut w, depth + 1u64)
+            w.key("arg")
+            write_expr_json(tree, arg, mut w, depth + 1u64)
+        },
+        .Select { target, path, default_expr } => {
+            w.field_str("kind", "Select")
+            w.key("target")
+            write_expr_json(tree, target, mut w, depth + 1u64)
+            w.key("attrpath")
+            write_attrpath_json(tree, path, mut w, depth)
+            w.key("default")
+            match default_expr {
+                .Some(d) => write_expr_json(tree, d, mut w, depth + 1u64),
+                .None => w.null(),
+            }
+        },
+        .HasAttr { target, path } => {
+            w.field_str("kind", "HasAttr")
+            w.key("target")
+            write_expr_json(tree, target, mut w, depth + 1u64)
+            w.key("attrpath")
+            write_attrpath_json(tree, path, mut w, depth)
+        },
+        .UnaryOp { op, expr } => {
+            w.field_str("kind", "UnaryOp")
+            w.field_str("op", op.name())
+            w.key("expr")
+            write_expr_json(tree, expr, mut w, depth + 1u64)
+        },
+        .BinOp { op, lhs, rhs } => {
+            w.field_str("kind", "BinOp")
+            w.field_str("op", op.name())
+            w.key("lhs")
+            write_expr_json(tree, lhs, mut w, depth + 1u64)
+            w.key("rhs")
+            write_expr_json(tree, rhs, mut w, depth + 1u64)
+        },
+        .Error { message } => {
+            w.field_str("kind", "Error")
+            w.field_str("message", message)
+        },
+    }
+    w.key("span")
+    write_span_json(mut w, node.span)
+    w.end_object()
+}
+
+/// Export a `NixTree` AST as a compact RFC 8259 JSON string using `std.json.Writer`.
+pub fn to_json(tree: NixTree) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(tree.src.len() * 2u64 + 64u64)
+    w.begin_object()
+    w.field_str("kind", "Root")
+    w.field_u64("node_count", tree.nodes.len())
+    w.field_u64("token_count", tree.tokens.len())
+    w.key("expr")
+    write_expr_json(tree, tree.root, mut w, 0u64)
+    w.end_object()
+    w.finish()
+}
+
+/// Export a full `ParseResult` (AST + diagnostics) as RFC 8259 JSON using `std.json.Writer`.
+pub fn parse_result_to_json(res: ParseResult) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(res.tree.src.len() * 2u64 + 128u64)
+    w.begin_object()
+    w.field_bool("ok", res.errors.is_empty())
+    w.key("root")
+    write_expr_json(res.tree, res.tree.root, mut w, 0u64)
+    w.key("errors")
+    w.begin_array()
+    for err in res.errors {
+        w.begin_object()
+        w.field_u64("line", err.line)
+        w.field_u64("col", err.col)
+        w.field_str("message", err.message)
+        w.key("span")
+        write_span_json(mut w, err.span)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

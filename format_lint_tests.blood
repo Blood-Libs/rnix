@@ -1,0 +1,284 @@
+/// Tests for Nix indented-string dedent/unescape, canonical formatter round-trip, JSON AST export,
+/// and all 8 static lint rules (`NIX001`–`NIX008`).
+namespace rnix
+
+priv fn has_rule(diags: [LintDiagnostic], rule: LintRule) -> bool {
+    for d in diags {
+        if d.rule == rule {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_rule(diags: [LintDiagnostic], rule: LintRule) -> u64 {
+    let n: u64 = 0u64
+    for d in diags {
+        if d.rule == rule {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// --- Indented String Dedent & Unescape (parity with `rnix-parser/src/ast/str_util.rs`) ---
+
+test "string: unescape_string for regular and indented strings" {
+    assert unescape_string(r#"Hello\n\"World\" :D"#, false) == "Hello\n\"World\" :D"
+    assert unescape_string(r#"\"Hello\""#, false) == "\"Hello\""
+    assert unescape_string(r#"a\rb\tc\\d\$e"#, false) == "a\rb\tc\\d$$e"
+
+    assert unescape_string(r#"Hello''\n'''World''' :D"#, true) == "Hello\n''World'' :D"
+    assert unescape_string(r#""Hello""#, true) == "\"Hello\""
+    assert unescape_string(r#"''${x} ''\t ''\r ''\\"#, true) == "$${x} \t \r \\"
+}
+
+test "string: dedent_indented_string matches Nix spec and rnix-parser str_util tests" {
+    // Leading whitespace-only first line stripped; common 2-space indent stripped.
+    assert dedent_indented_string("''\n  hello\n  world''") == "hello\nworld"
+
+    // Trailing space on single-line indented string is preserved.
+    assert dedent_indented_string("''hello ''") == "hello "
+
+    // Trailing spaces after final newline on multiline indented string are stripped.
+    assert dedent_indented_string("''hello\n ''") == "hello\n"
+
+    // Full rnix-parser `str_util::tests::parts` fixture (whitespace-only lines > min_indent keep extra spaces).
+    let raw: str = "\n                        \n                              \n                    This is a multiline string :D\n                      indented by two\n                    \\'\\'\\'\\'\\\n                    ''$${ interpolation was escaped }\n                    two single quotes: '''\n                    three single quotes: ''''\n                "
+    let expected: str = "    \n          \nThis is a multiline string :D\n  indented by two\n\\'\\'\\'\\'\\\n$${ interpolation was escaped }\ntwo single quotes: ''\nthree single quotes: '''\n"
+    assert dedent_indented_string(raw) == expected
+
+    // `interpolation.nix` from `rnix-parser/src/tests.rs` with interpolations inside indented string.
+    let interp_src: str = "''\n    The set's x value is: $${\n      {\n        x = \"1\";\n        y = \"2\";\n      }.x\n    }\n\n    This line shall have no indention\n      This line shall be indented by 2\n    ''\\n\n    $${ \"hi\" }\n  ''"
+    let tree: NixTree = parse_strict(interp_src)?
+    let norm: Vec<NormalizedStrPart> = tree.normalized_str_parts(tree.root)
+    assert norm.len() == 5u64
+    assert norm[0u64] == .Literal { text: "The set's x value is: " }
+    assert norm[1u64] is .Interpol { .. }
+    assert norm[2u64] == .Literal { text: "\n\nThis line shall have no indention\n  This line shall be indented by 2\n\n\n" }
+    assert norm[3u64] is .Interpol { .. }
+    assert norm[4u64] == .Literal { text: "\n" }
+
+    // Real nixpkgs release-notes multiline string with 2 interpolations (`str_util::tests::parts_ast`)
+    let nixpkgs_str: str = "''\n\n        This version requires Nix >= $${requiredVersion}, please upgrade:\n\n        - Line one\n          indented two\n\n        See $${toString ./release-notes}.\n      ''"
+    let np_tree: NixTree = parse_strict(nixpkgs_str)?
+    let np_parts: Vec<NormalizedStrPart> = np_tree.normalized_str_parts(np_tree.root)
+    assert np_parts.len() == 5u64
+    assert np_parts[0u64] == .Literal { text: "\nThis version requires Nix >= " }
+    assert np_parts[1u64] is .Interpol { .. }
+    assert np_parts[2u64] == .Literal { text: ", please upgrade:\n\n- Line one\n  indented two\n\nSee " }
+    assert np_parts[3u64] is .Interpol { .. }
+    assert np_parts[4u64] == .Literal { text: ".\n" }
+}
+
+// --- Canonical Formatter Round-Trip & JSON Export ---
+
+test "format: canonical formatter preserves AST equivalence and is idempotent" {
+    let samples: Vec<str> = [
+        "1 + 2 * 3 + 4 / (5 - 6)",
+        "(1 + 2) * (3 - 4)",
+        "a -> b -> c",
+        "(a -> b) -> c",
+        "a ++ b ++ c",
+        "(a ++ b) ++ c",
+        "a // b // c",
+        "(a // b) // c",
+        "false -> !false && false == true || true",
+        "!(a && b)",
+        "-(a + b)",
+        "--x",
+        "5 * -(3 - 2)",
+        "a.b.c or 1 + 1",
+        "a.b.$${c}.\"d\" or (f x)",
+        "foo foldl or false",
+        "[ (f x) a.b (a.b or c) (-1) ]",
+        "let a = 1; b = a + 2; inherit (pkgs) git vim; in { inherit a; c.d = b; }",
+        "let { a = 42; body = a; }",
+        "rec { a = 1; b = a + 1; }",
+        "{ a, b ? \"default\", ... } @ args: args.a + b",
+        "args @ { a ? { }, b }: a // b",
+        "with pkgs; assert true; if a then b else c",
+        "\"hello $${world}!\"",
+        "''\n  line 1 $${x}\n    line 2\n''",
+        "./foo$${bar}/baz",
+        "<nixpkgs/lib>",
+        "https://nixos.org/nix/install",
+        "builtins.toString <| 1 + 1 |> foo",
+        "__curPos",
+    ]
+    for src in samples {
+        let t1: NixTree = parse_strict(src)?
+        let f1: str = format_nix(t1)
+        let t2: NixTree = parse_strict(f1)?
+        assert ast_equiv(t1, t2)
+        // Formatting twice must be strictly identical (idempotent).
+        let f2: str = format_nix(t2)
+        assert f1 == f2
+    }
+
+    // Custom indentation width (4 spaces).
+    let t_ind: NixTree = parse_strict("{ a = 1; }")?
+    let f4: str = format_with_options(t_ind, FormatOptions { indent_width: 4u64 })
+    assert f4 == "{\n    a = 1;\n}"
+}
+
+test "json: to_json and parse_result_to_json emit valid RFC 8259 JSON inspectable via std.json.Cursor" {
+    let t: NixTree = parse_strict("let x = 1 + 2; in x")?
+    let j: str = to_json(t)
+    let cur: std.json.Cursor = std.json.Cursor.new(j)
+    assert cur.field("kind")?.as_str()? == "Root"
+    assert cur.field("node_count")?.as_u64()? >= 4u64
+    let expr_cur: std.json.Cursor = cur.field("expr")?
+    assert expr_cur.field("kind")?.as_str()? == "LetIn"
+    assert expr_cur.field("body")?.field("kind")?.as_str()? == "Ident"
+    assert expr_cur.field("body")?.field("name")?.as_str()? == "x"
+
+    // Error parse result JSON
+    let bad: ParseResult = parse("let a = ; in a")
+    let bj: str = parse_result_to_json(bad)
+    let bcur: std.json.Cursor = std.json.Cursor.new(bj)
+    assert !bcur.field("ok")?.as_bool()?
+}
+
+// --- Static Linter Tests (`NIX001`–`NIX008`) ---
+
+test "lint NIX001: unused let binding, mutual recursion, shadowing, and dynamic references" {
+    // Unused let binding -> NIX001
+    let d1: Vec<LintDiagnostic> = lint_source("let unused = 1; used = 2; in used")
+    assert count_rule(d1, .Nix001) == 1u64
+    assert d1[0u64].code == "NIX001"
+    assert d1[0u64].message.contains("unused")
+
+    // Shadowed outer let binding -> outer `x` is unused!
+    let d2: Vec<LintDiagnostic> = lint_source("let x = 1; in let x = 2; in x")
+    assert count_rule(d2, .Nix001) == 1u64
+
+    // Static attrset LHS key `{ x = 1; }` does NOT reference outer `x`.
+    let d3: Vec<LintDiagnostic> = lint_source("let x = 1; in { x = 2; }")
+    assert count_rule(d3, .Nix001) == 1u64
+
+    // Dynamic attrset key `{ ${x} = 2; }`, `inherit x;`, and mutual recursion all count as uses!
+    assert lint_source("let x = \"k\"; in { $${x} = 2; }").is_empty()
+    assert lint_source("let x = 1; in { inherit x; }").is_empty()
+    assert lint_source("let a = b + 1; b = 2; in a").is_empty()
+    assert lint_source("let _ignored = 1; in 2").is_empty()
+}
+
+test "lint NIX002: unused function parameters and underscore ignore" {
+    // Unused simple parameter
+    let d1: Vec<LintDiagnostic> = lint_source("x: 42")
+    assert count_rule(d1, .Nix002) == 1u64
+
+    // Unused pattern parameter + unused @bind
+    let d2: Vec<LintDiagnostic> = lint_source("{ a, b, _c } @ args: a")
+    assert count_rule(d2, .Nix002) == 2u64 // `b` and `args`, NOT `_c`!
+
+    // Underscore-prefixed parameters ignored everywhere
+    assert lint_source("_x: 42").is_empty()
+    assert lint_source("_args @ { a, _b, ... }: a").is_empty()
+
+    // Parameter used inside another parameter's default expression counts as used!
+    assert lint_source("{ a, b ? a + 1 }: b").is_empty()
+}
+
+test "lint NIX003: redundant and nested with expressions" {
+    // Redundant `with` (no free identifiers referenced in body)
+    let d1: Vec<LintDiagnostic> = lint_source("with pkgs; 42")
+    assert count_rule(d1, .Nix003) == 1u64
+
+    // Redundant `with` when all referenced identifiers are lexically bound
+    let d2: Vec<LintDiagnostic> = lint_source("let x = 1; in with pkgs; x")
+    assert count_rule(d2, .Nix003) == 1u64
+
+    // Nested `with` shadowing enclosing `with` scope
+    let d3: Vec<LintDiagnostic> = lint_source("with pkgs; with lib; [ hello ]")
+    assert has_rule(d3, .Nix003)
+
+    // Legitimate single `with` referencing free variables -> clean!
+    assert lint_source("with pkgs; [ git vim curl ]").is_empty()
+}
+
+test "lint NIX004: boolean if simplification" {
+    let d1: Vec<LintDiagnostic> = lint_source("x: if x > 0 then true else false")
+    assert count_rule(d1, .Nix004) == 1u64
+
+    let d2: Vec<LintDiagnostic> = lint_source("x: if x > 0 then (false) else true")
+    assert count_rule(d2, .Nix004) == 1u64
+
+    // Non-boolean branches -> clean!
+    assert lint_source("x: if x > 0 then true else x").is_empty()
+    assert lint_source("x: if x > 0 then 1 else 2").is_empty()
+
+    // Locally shadowed `true`/`false` -> clean!
+    assert lint_source("let true = 1; false = 2; in x: if x then true else false").is_empty()
+}
+
+test "lint NIX005: duplicate attribute keys in the same attrset" {
+    let d1: Vec<LintDiagnostic> = lint_source("{ a = 1; a = 2; }")
+    assert count_rule(d1, .Nix005) == 1u64
+
+    let d2: Vec<LintDiagnostic> = lint_source("{ a.b = 1; a.b = 2; }")
+    assert count_rule(d2, .Nix005) == 1u64
+
+    let d3: Vec<LintDiagnostic> = lint_source("{ \"a\" = 1; a = 2; }")
+    assert count_rule(d3, .Nix005) == 1u64
+
+    let d4: Vec<LintDiagnostic> = lint_source("let x = 1; in { inherit x; x = 2; }")
+    assert count_rule(d4, .Nix005) == 1u64
+
+    // Distinct nested paths under same prefix `{ a.b = 1; a.c = 2; }` are valid Nix -> clean!
+    assert lint_source("{ a.b = 1; a.c = 2; }").is_empty()
+}
+
+test "lint NIX006: empty or non-self-referential rec attrset" {
+    let d1: Vec<LintDiagnostic> = lint_source("rec { }")
+    assert count_rule(d1, .Nix006) == 1u64
+
+    let d2: Vec<LintDiagnostic> = lint_source("rec { a = 1; b = 2; }")
+    assert count_rule(d2, .Nix006) == 1u64
+
+    // Outer inherit without self-reference still triggers NIX006 (and marks outer `a` used!)
+    let d3: Vec<LintDiagnostic> = lint_source("let a = 1; in rec { inherit a; b = 2; }")
+    assert count_rule(d3, .Nix006) == 1u64
+    assert count_rule(d3, .Nix001) == 0u64
+
+    // Genuine self-referencing `rec` -> clean!
+    assert lint_source("rec { pname = \"app\"; version = \"1.0\"; name = \"$${pname}-$${version}\"; }").is_empty()
+    assert lint_source("let a = 1; in rec { inherit a; b = a + 1; }").is_empty()
+}
+
+test "lint NIX007 and NIX008: legacy let and empty inherit" {
+    let d1: Vec<LintDiagnostic> = lint_source("let { x = 1; body = x; }")
+    assert count_rule(d1, .Nix007) == 1u64
+
+    let d2: Vec<LintDiagnostic> = lint_source("{ inherit; }")
+    assert count_rule(d2, .Nix008) == 1u64
+
+    let d3: Vec<LintDiagnostic> = lint_source("pkgs: { inherit (pkgs); }")
+    assert count_rule(d3, .Nix008) == 1u64
+}
+
+test "lint: clean realistic Nix package derivation has 0 findings, dirty sample triggers all 8 rules" {
+    let clean: str = "{ lib, stdenv, fetchFromGitHub }:\nlet\n  pname = \"hello\";\n  version = \"1.2.3\";\nin\nstdenv.mkDerivation rec {\n  inherit pname version;\n  src = fetchFromGitHub {\n    owner = \"example\";\n    repo = pname;\n    rev = \"v$${version}\";\n  };\n  meta = with lib; {\n    description = \"Example $${name}\";\n    license = licenses.mit;\n  };\n}"
+    assert lint_source(clean).is_empty()
+
+    let dirty: str = "{ used, unusedParam }:\nlet\n  deadLet = 1;\n  leg = let { body = used; };\nin\nwith leg; with leg; rec {\n  dup = 1;\n  dup = 2;\n  flag = if used then true else false;\n  inherit;\n}"
+    let diags: Vec<LintDiagnostic> = lint_source(dirty)
+    assert has_rule(diags, .Nix001)
+    assert has_rule(diags, .Nix002)
+    assert has_rule(diags, .Nix003)
+    assert has_rule(diags, .Nix004)
+    assert has_rule(diags, .Nix005)
+    assert has_rule(diags, .Nix006)
+    assert has_rule(diags, .Nix007)
+    assert has_rule(diags, .Nix008)
+
+    // Subtle scoping: `inherit (a) b;` uses `a` (not outer `b`), and `rec` shadows outer `let`.
+    let scope1: Vec<LintDiagnostic> = lint_source("let a = { b = 1; }; b = 2; in { inherit (a) b; }")
+    assert count_rule(scope1, .Nix001) == 1u64
+    assert scope1[0u64].message.contains("`b`")
+
+    let scope2: Vec<LintDiagnostic> = lint_source("let a = 99; in rec { a = 1; b = a; }")
+    assert count_rule(scope2, .Nix001) == 1u64
+    assert count_rule(scope2, .Nix006) == 0u64
+}

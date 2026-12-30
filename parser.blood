@@ -1,0 +1,1485 @@
+/// Resilient recursive-descent parser for the Nix Expression Language.
+///
+/// Mirrors official Nix (`parser.y`) and `NixOS/rnix-parser` (`src/parser.rs`) precedence,
+/// associativity, `or`-as-identifier rule, `__curPos`, pipe operators (`|>`, `<|`),
+/// formal pattern destructuring (`@`, `?`, `...`), and error recovery.
+/// Enforces `MAX_DEPTH = 128` against pathological nesting without trapping.
+namespace rnix
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    nodes: Vec<ExprNode>,
+    errors: Vec<NixError>,
+    depth: u64,
+    max_depth: u64,
+    depth_exceeded: bool,
+}
+
+@overflow(wrap)
+priv fn make_sip_key(seed: u64) -> std.crypto.SipKey {
+    let k0: u64 = 0x726e_6978_5f62_6c64u64 ^ seed
+    let k1: u64 = 0x9e37_79b9_7f4a_7c15u64 ^ (seed * 0x517c_c1b7_2722_0a95u64)
+    std.crypto.SipKey.from_bytes([
+        (k0 & 0xffu64).to_u8(),
+        ((k0 >> 8u64) & 0xffu64).to_u8(),
+        ((k0 >> 16u64) & 0xffu64).to_u8(),
+        ((k0 >> 24u64) & 0xffu64).to_u8(),
+        ((k0 >> 32u64) & 0xffu64).to_u8(),
+        ((k0 >> 40u64) & 0xffu64).to_u8(),
+        ((k0 >> 48u64) & 0xffu64).to_u8(),
+        ((k0 >> 56u64) & 0xffu64).to_u8(),
+        (k1 & 0xffu64).to_u8(),
+        ((k1 >> 8u64) & 0xffu64).to_u8(),
+        ((k1 >> 16u64) & 0xffu64).to_u8(),
+        ((k1 >> 24u64) & 0xffu64).to_u8(),
+        ((k1 >> 32u64) & 0xffu64).to_u8(),
+        ((k1 >> 40u64) & 0xffu64).to_u8(),
+        ((k1 >> 48u64) & 0xffu64).to_u8(),
+        ((k1 >> 56u64) & 0xffu64).to_u8(),
+    ])
+}
+
+priv fn Parser.new(move tokens: Vec<Token>, move lex_errors: Vec<NixError>, max_depth: u64) -> Parser {
+    Parser {
+        tokens,
+        pos: 0u64,
+        nodes: [],
+        errors: lex_errors,
+        depth: 0u64,
+        max_depth,
+        depth_exceeded: false,
+    }
+}
+
+priv fn Parser.alloc(mut p: Parser, move kind: ExprKind, span: Span, first_tok: u64, last_tok: u64) -> ExprId {
+    let idx: u64 = p.nodes.len()
+    p.nodes.push(ExprNode { kind, span, first_tok, last_tok })
+    ExprId { idx }
+}
+
+priv fn Parser.eof_offset(p: Parser, src: str) -> u64 {
+    if p.tokens.len() > 0u64 {
+        p.tokens[p.tokens.len() - 1u64].span.end
+    } else {
+        src.len()
+    }
+}
+
+priv fn Parser.cur_offset(p: Parser, src: str) -> u64 {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].span.start
+    } else {
+        p.eof_offset(src)
+    }
+}
+
+priv fn Parser.prev_end_offset(p: Parser) -> u64 {
+    if p.pos > 0u64 && p.pos - 1u64 < p.tokens.len() {
+        p.tokens[p.pos - 1u64].span.end
+    } else {
+        0u64
+    }
+}
+
+priv fn Parser.skip_trivia(mut p: Parser) {
+    while p.pos < p.tokens.len() && p.tokens[p.pos].is_trivia() {
+        p.pos += 1u64
+    }
+}
+
+priv fn Parser.peek_raw(p: Parser) -> Option<Token> {
+    if p.pos < p.tokens.len() {
+        .Some(p.tokens[p.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.peek_raw_kind(p: Parser) -> Option<TokenKind> {
+    if p.pos < p.tokens.len() {
+        .Some(p.tokens[p.pos].kind)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.peek(mut p: Parser) -> Option<TokenKind> {
+    p.skip_trivia()
+    p.peek_raw_kind()
+}
+
+priv fn Parser.peek_token(mut p: Parser) -> Option<Token> {
+    p.skip_trivia()
+    p.peek_raw()
+}
+
+priv fn Parser.peek_ahead(p: Parser, n: u64) -> Option<TokenKind> {
+    let seen: u64 = 0u64
+    let idx: u64 = p.pos
+    while idx < p.tokens.len() {
+        let k: TokenKind = p.tokens[idx].kind
+        if !k.is_trivia() {
+            if seen == n {
+                return .Some(k)
+            }
+            seen += 1u64
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv fn Parser.bump_raw(mut p: Parser) -> Option<Token> {
+    if p.pos < p.tokens.len() {
+        let tok: Token = p.tokens[p.pos]
+        p.pos += 1u64
+        .Some(tok)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.bump(mut p: Parser) -> Option<Token> {
+    p.skip_trivia()
+    p.bump_raw()
+}
+
+priv fn Parser.push_error(mut p: Parser, src: str, kind: NixErrorKind, span: Span, move message: str) {
+    p.errors.push(NixError.at(src, kind, span, move message))
+}
+
+priv fn Parser.push_eof_error(mut p: Parser, src: str, kind: NixErrorKind, move message: str) {
+    let end: u64 = p.eof_offset(src)
+    p.errors.push(NixError.at(src, kind, Span.new(end, end), move message))
+}
+
+priv fn Parser.expect_tok(mut p: Parser, src: str, expected: TokenKind) -> Option<Token> {
+    match p.peek_token() {
+        .Some(tok) if tok.kind == expected => {
+            p.bump_raw()
+        },
+        .Some(tok) => {
+            p.push_error(
+                src,
+                .UnexpectedWanted,
+                tok.span,
+                "unexpected ${tok.kind.name()}, expected ${expected.name()}",
+            )
+            .None
+        },
+        .None => {
+            p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file, expected ${expected.name()}")
+            .None
+        },
+    }
+}
+
+priv fn Parser.enter_depth(mut p: Parser, src: str) -> bool {
+    if p.depth >= p.max_depth {
+        if !p.depth_exceeded {
+            p.depth_exceeded = true
+            let off: u64 = p.cur_offset(src)
+            p.push_error(
+                src,
+                .RecursionLimitExceeded,
+                Span.new(off, p.eof_offset(src)),
+                "recursion limit exceeded (max depth ${p.max_depth})",
+            )
+        }
+        p.pos = p.tokens.len()
+        return false
+    }
+    p.depth += 1u64
+    true
+}
+
+priv fn Parser.leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn Parser.make_error_expr(mut p: Parser, span: Span, first_tok: u64, last_tok: u64, move msg: str) -> ExprId {
+    p.alloc(.Error { message: msg }, span, first_tok, last_tok)
+}
+
+priv fn Parser.parse_string(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let start_off: u64 = p.cur_offset(src)
+    let start_tok: Option<Token> = p.bump_raw()
+    let multiline: bool = match start_tok {
+        .Some(t) => t.text(src) == "''",
+        .None => false,
+    }
+
+    let parts: Vec<StrPart> = []
+    while true {
+        match p.peek_raw() {
+            .Some(tok) if tok.kind == .StringEnd => {
+                let _ = p.bump_raw()
+                break
+            },
+            .Some(tok) if tok.kind == .StringContent => {
+                let _ = p.bump_raw()
+                parts.push(.Literal { text: tok.text(src).to_owned(), span: tok.span })
+            },
+            .Some(tok) if tok.kind == .InterpolStart => {
+                let istart: u64 = tok.span.start
+                let _ = p.bump_raw()
+                let inner: ExprId = p.parse_expr(src)
+                let iend: u64 = match p.expect_tok(src, .InterpolEnd) {
+                    .Some(et) => et.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                parts.push(.Interpol { expr: inner, span: Span.new(istart, iend) })
+            },
+            .Some(tok) if tok.kind == .Error => {
+                let _ = p.bump_raw()
+                // Lexer already recorded UnterminatedString / InvalidToken for Error tokens inside strings.
+                break
+            },
+            .Some(tok) => {
+                p.push_error(
+                    src,
+                    .UnexpectedWanted,
+                    tok.span,
+                    "unexpected ${tok.kind.name()} inside string literal",
+                )
+                let _ = p.bump_raw()
+                break
+            },
+            .None => {
+                p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file, expected TOKEN_STRING_END")
+                break
+            },
+        }
+    }
+
+    let end_off: u64 = p.prev_end_offset()
+    let final_end: u64 = if end_off >= start_off { end_off } else { start_off }
+    p.alloc(.Str { multiline, parts }, Span.new(start_off, final_end), first_tok, p.pos)
+}
+
+priv fn Parser.parse_path(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let first: Option<Token> = p.bump_raw()
+    let tok0: Token = match first {
+        .Some(t) => t,
+        .None => {
+            let off: u64 = p.eof_offset(src)
+            return p.make_error_expr(Span.new(off, off), first_tok, p.pos, "expected path token")
+        },
+    }
+
+    let path_kind: PathKind = match tok0.kind {
+        .PathAbs => .Abs,
+        .PathRel => .Rel,
+        .PathHome => .Home,
+        _ => .Search,
+    }
+
+    let parts: Vec<PathPart> = [.Literal { text: tok0.text(src).to_owned(), span: tok0.span }]
+    let end_off: u64 = tok0.span.end
+
+    // Search paths (<nixpkgs>) do not support interpolation; other paths continue immediately on `${`.
+    if path_kind != .Search && p.peek_raw_kind() == .Some(.InterpolStart) {
+        while true {
+            match p.peek_raw() {
+                .Some(t) if t.kind is .PathAbs | .PathRel | .PathHome => {
+                    let _ = p.bump_raw()
+                    parts.push(.Literal { text: t.text(src).to_owned(), span: t.span })
+                    end_off = t.span.end
+                },
+                .Some(t) if t.kind == .InterpolStart => {
+                    let istart: u64 = t.span.start
+                    let _ = p.bump_raw()
+                    let inner: ExprId = p.parse_expr(src)
+                    let iend: u64 = match p.expect_tok(src, .InterpolEnd) {
+                        .Some(et) => et.span.end,
+                        .None => p.prev_end_offset(),
+                    }
+                    parts.push(.Interpol { expr: inner, span: Span.new(istart, iend) })
+                    if iend > end_off {
+                        end_off = iend
+                    }
+                },
+                _ => break,
+            }
+        }
+    }
+
+    p.alloc(.Path { kind: path_kind, parts }, Span.new(tok0.span.start, end_off), first_tok, p.pos)
+}
+
+priv fn Parser.parse_attr(mut p: Parser, src: str) -> Option<Attr> {
+    match p.peek_token() {
+        .Some(tok) if tok.kind == .InterpolStart => {
+            let start_off: u64 = tok.span.start
+            let _ = p.bump_raw()
+            let expr: ExprId = p.parse_expr(src)
+            let end_off: u64 = match p.expect_tok(src, .InterpolEnd) {
+                .Some(et) => et.span.end,
+                .None => p.prev_end_offset(),
+            }
+            .Some(Attr { kind: .Dynamic { expr }, span: Span.new(start_off, end_off) })
+        },
+        .Some(tok) if tok.kind == .StringStart => {
+            let expr: ExprId = p.parse_string(src)
+            let sp: Span = match p.nodes.get_view(expr.idx) {
+                .Some(n) => n.span,
+                .None => tok.span,
+            }
+            .Some(Attr { kind: .Str { expr }, span: sp })
+        },
+        .Some(tok) if tok.kind is .Ident | .Or | .CurPos => {
+            let _ = p.bump_raw()
+            .Some(Attr { kind: .Ident { name: tok.text(src).to_owned() }, span: tok.span })
+        },
+        .Some(tok) => {
+            p.push_error(
+                src,
+                .UnexpectedWanted,
+                tok.span,
+                "unexpected ${tok.kind.name()}, expected attribute name, string, or interpolation",
+            )
+            .None
+        },
+        .None => {
+            p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file, expected attribute")
+            .None
+        },
+    }
+}
+
+priv fn Parser.parse_attrpath(mut p: Parser, src: str) -> Attrpath {
+    p.skip_trivia()
+    let start_off: u64 = p.cur_offset(src)
+    let attrs: Vec<Attr> = []
+    let end_off: u64 = start_off
+
+    while true {
+        match p.parse_attr(src) {
+            .Some(a) => {
+                end_off = a.span.end
+                attrs.push(move a)
+            },
+            .None => break,
+        }
+        if p.peek() == .Some(.Dot) {
+            let dt: Option<Token> = p.bump_raw()
+            if dt is .Some(t) {
+                end_off = t.span.end
+            }
+        } else {
+            break
+        }
+    }
+
+    Attrpath { attrs, span: Span.new(start_off, end_off) }
+}
+
+priv fn Parser.parse_pattern(
+    mut p: Parser,
+    src: str,
+    lbrace_span: Span,
+    move pre_bind_name: Option<str>,
+    pre_bind_span: Option<Span>,
+) -> Pattern {
+    let bound: bool = pre_bind_name.is_some()
+    let entries: Vec<PatEntry> = []
+    let has_ellipsis: bool = false
+    let bind_name: Option<str> = pre_bind_name
+    let bind_span: Option<Span> = pre_bind_span
+    let bind_before: bool = bound
+    let seen: std.SecureMap<str, u64> = std.SecureMap.with_key(make_sip_key(lbrace_span.start ^ src.len()))
+
+    if bind_name is .Some(bn) {
+        seen.insert(bn.clone(), 1u64)
+    }
+
+    let start_off: u64 = match bind_span {
+        .Some(bs) => bs.start,
+        .None => lbrace_span.start,
+    }
+    let end_off: u64 = lbrace_span.end
+
+    if p.peek() == .Some(.RBrace) {
+        if p.bump_raw() is .Some(rb) {
+            end_off = rb.span.end
+        }
+    } else {
+        while true {
+            let before_pos: u64 = p.pos
+            match p.peek_token() {
+                .Some(tok) if tok.kind == .RBrace => {
+                    let _ = p.bump_raw()
+                    end_off = tok.span.end
+                    break
+                },
+                .Some(tok) if tok.kind == .Ellipsis => {
+                    let _ = p.bump_raw()
+                    has_ellipsis = true
+                    end_off = tok.span.end
+                    if p.expect_tok(src, .RBrace) is .Some(rb) {
+                        end_off = rb.span.end
+                    }
+                    break
+                },
+                .Some(tok) if tok.kind == .Ident => {
+                    let _ = p.bump_raw()
+                    let name: str = tok.text(src).to_owned()
+                    let name_span: Span = tok.span
+                    if seen.contains_str(name) {
+                        p.push_error(
+                            src,
+                            .DuplicatedArgs,
+                            name_span,
+                            "argument `${name}` is duplicated in pattern",
+                        )
+                    } else {
+                        seen.insert(name.clone(), 1u64)
+                    }
+                    let entry_end: u64 = name_span.end
+                    let default_expr: Option<ExprId> = if p.peek() == .Some(.Question) {
+                        let _ = p.bump_raw()
+                        let d: ExprId = p.parse_expr(src)
+                        if p.nodes.get_view(d.idx) is .Some(dn) {
+                            entry_end = dn.span.end
+                        }
+                        .Some(d)
+                    } else {
+                        .None
+                    }
+                    entries.push(PatEntry {
+                        name,
+                        name_span,
+                        default: default_expr,
+                        span: Span.new(name_span.start, entry_end),
+                    })
+                    end_off = entry_end
+                    if p.peek() == .Some(.Comma) {
+                        if p.bump_raw() is .Some(cm) {
+                            end_off = cm.span.end
+                        }
+                    } else {
+                        if p.expect_tok(src, .RBrace) is .Some(rb) {
+                            end_off = rb.span.end
+                        }
+                        break
+                    }
+                },
+                .Some(tok) => {
+                    p.push_error(
+                        src,
+                        .UnexpectedWanted,
+                        tok.span,
+                        "unexpected ${tok.kind.name()} in lambda pattern, expected identifier, `...`, or `}`",
+                    )
+                    let _ = p.bump_raw()
+                    end_off = tok.span.end
+                    if p.pos == before_pos {
+                        break
+                    }
+                },
+                .None => {
+                    p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file in lambda pattern")
+                    break
+                },
+            }
+        }
+    }
+
+    if p.peek() == .Some(.At) {
+        let at_tok: Option<Token> = p.bump_raw()
+        let at_start: u64 = match at_tok {
+            .Some(t) => t.span.start,
+            .None => end_off,
+        }
+        match p.expect_tok(src, .Ident) {
+            .Some(it) => {
+                end_off = it.span.end
+                let bname: str = it.text(src).to_owned()
+                if bound {
+                    p.push_error(
+                        src,
+                        .UnexpectedDoubleBind,
+                        Span.new(at_start, it.span.end),
+                        "unexpected double `@` bind in lambda pattern",
+                    )
+                } else {
+                    if seen.contains_str(bname) {
+                        p.push_error(
+                            src,
+                            .DuplicatedArgs,
+                            it.span,
+                            "argument `${bname}` is duplicated by `@` bind",
+                        )
+                    }
+                    bind_name = .Some(bname)
+                    bind_span = .Some(it.span)
+                    bind_before = false
+                }
+            },
+            .None => {
+                if bound {
+                    p.push_error(
+                        src,
+                        .UnexpectedDoubleBind,
+                        Span.new(at_start, p.prev_end_offset()),
+                        "unexpected double `@` bind in lambda pattern",
+                    )
+                }
+            },
+        }
+    }
+
+    Pattern {
+        entries,
+        has_ellipsis,
+        bind_name,
+        bind_span,
+        bind_before,
+        span: Span.new(start_off, end_off),
+    }
+}
+
+priv fn Parser.skip_to_entry_sync(mut p: Parser, until: TokenKind) {
+    while true {
+        match p.peek() {
+            .None => break,
+            .Some(k) if k == until || k == .Semicolon || k == .Inherit => break,
+            .Some(_) => {
+                let _ = p.bump_raw()
+            },
+        }
+    }
+}
+
+priv fn Parser.parse_entries(mut p: Parser, src: str, until: TokenKind) -> (Vec<Entry>, u64) {
+    let entries: Vec<Entry> = []
+    let end_off: u64 = p.prev_end_offset()
+
+    while true {
+        let before_pos: u64 = p.pos
+        match p.peek_token() {
+            .None => {
+                p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file, expected ${until.name()}")
+                break
+            },
+            .Some(tok) if tok.kind == until => {
+                let _ = p.bump_raw()
+                end_off = tok.span.end
+                break
+            },
+            .Some(tok) if tok.kind == .Inherit => {
+                let inh_start: u64 = tok.span.start
+                let _ = p.bump_raw()
+                let from_expr: Option<ExprId> = if p.peek() == .Some(.LParen) {
+                    let _ = p.bump_raw()
+                    let fe: ExprId = p.parse_expr(src)
+                    let _ = p.expect_tok(src, .RParen)
+                    .Some(fe)
+                } else {
+                    .None
+                }
+
+                let inh_attrs: Vec<Attr> = []
+                while true {
+                    let attr_before: u64 = p.pos
+                    match p.peek() {
+                        .None => {
+                            p.push_eof_error(src, .UnexpectedEof, "unexpected end of file inside `inherit`")
+                            break
+                        },
+                        .Some(.Semicolon) => break,
+                        .Some(k) if k == until => break,
+                        .Some(_) => {
+                            match p.parse_attr(src) {
+                                .Some(a) => inh_attrs.push(move a),
+                                .None => {
+                                    // Consume invalid token inside inherit to guarantee progress.
+                                    let _ = p.bump_raw()
+                                },
+                            }
+                        },
+                    }
+                    if p.pos == attr_before {
+                        break
+                    }
+                }
+
+                let inh_end: u64 = match p.expect_tok(src, .Semicolon) {
+                    .Some(st) => st.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                end_off = inh_end
+                entries.push(.Inherit {
+                    from: from_expr,
+                    attrs: inh_attrs,
+                    span: Span.new(inh_start, inh_end),
+                })
+            },
+            .Some(tok) => {
+                let e_start: u64 = tok.span.start
+                let path: Attrpath = p.parse_attrpath(src)
+                if path.attrs.is_empty() {
+                    // Could not parse an attribute; skip unexpected token to avoid infinite loop.
+                    let _ = p.bump_raw()
+                    end_off = p.prev_end_offset()
+                    if p.pos == before_pos {
+                        break
+                    }
+                    continue
+                }
+                if p.peek() != .Some(.Assign) {
+                    let got_tok: Option<Token> = p.peek_token()
+                    match got_tok {
+                        .Some(gt) => p.push_error(
+                            src,
+                            .UnexpectedWanted,
+                            gt.span,
+                            "unexpected ${gt.kind.name()}, expected TOKEN_ASSIGN",
+                        ),
+                        .None => p.push_eof_error(src, .UnexpectedEofWanted, "unexpected end of file, expected TOKEN_ASSIGN"),
+                    }
+                    // Recover toward `=` or `;` or `until` (like rnix-parser's expect_peek_any).
+                    while true {
+                        match p.peek() {
+                            .None => break,
+                            .Some(.Assign) | .Some(.Semicolon) => break,
+                            .Some(k) if k == until => break,
+                            .Some(_) => {
+                                let _ = p.bump_raw()
+                            },
+                        }
+                    }
+                }
+                if p.peek() == .Some(.Assign) {
+                    let _ = p.bump_raw()
+                    let val: ExprId = p.parse_expr(src)
+                    let semi_end: u64 = if p.peek() == .Some(.Semicolon) {
+                        match p.bump_raw() {
+                            .Some(st) => st.span.end,
+                            .None => p.prev_end_offset(),
+                        }
+                    } else {
+                        let _ = p.expect_tok(src, .Semicolon)
+                        p.skip_to_entry_sync(until)
+                        if p.peek() == .Some(.Semicolon) {
+                            match p.bump_raw() {
+                                .Some(st) => st.span.end,
+                                .None => p.prev_end_offset(),
+                            }
+                        } else {
+                            p.prev_end_offset()
+                        }
+                    }
+                    end_off = semi_end
+                    entries.push(.AttrpathValue {
+                        path,
+                        value: val,
+                        span: Span.new(e_start, semi_end),
+                    })
+                } else if p.peek() == .Some(.Semicolon) {
+                    let _ = p.bump_raw()
+                    end_off = p.prev_end_offset()
+                }
+            },
+        }
+        if p.pos == before_pos {
+            let _ = p.bump_raw()
+            if p.pos == before_pos {
+                break
+            }
+        }
+    }
+
+    (entries, end_off)
+}
+
+priv fn Parser.looks_like_pattern(p: Parser) -> bool {
+    let la0: Option<TokenKind> = p.peek_ahead(1u64)
+    let la1: Option<TokenKind> = p.peek_ahead(2u64)
+    match (la0, la1) {
+        (.Some(.Ident), .Some(.Comma)) => true,
+        (.Some(.Ident), .Some(.Question)) => true,
+        (.Some(.Ident), .Some(.RBrace)) => true,
+        (.Some(.Ellipsis), .Some(.RBrace)) => true,
+        (.Some(.RBrace), .Some(.Colon)) => true,
+        (.Some(.RBrace), .Some(.At)) => true,
+        _ => false,
+    }
+}
+
+priv fn Parser.parse_simple(mut p: Parser, src: str) -> ExprId {
+    if !p.enter_depth(src) {
+        let off: u64 = p.eof_offset(src)
+        return p.make_error_expr(Span.new(off, off), p.pos, p.pos, "recursion limit exceeded")
+    }
+    let out: ExprId = p.parse_simple_inner(src)
+    p.leave_depth()
+    out
+}
+
+priv fn Parser.parse_simple_inner(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let tok_opt: Option<Token> = p.peek_raw()
+    let tok: Token = match tok_opt {
+        .Some(t) => t,
+        .None => {
+            p.push_eof_error(src, .UnexpectedEof, "unexpected end of file, expected expression")
+            let off: u64 = p.eof_offset(src)
+            return p.make_error_expr(Span.new(off, off), first_tok, p.pos, "unexpected end of file")
+        },
+    }
+
+    let primary: ExprId = match tok.kind {
+        .LParen => {
+            let _ = p.bump_raw()
+            let inner: ExprId = p.parse_expr(src)
+            let end_off: u64 = match p.expect_tok(src, .RParen) {
+                .Some(rp) => rp.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.Paren { expr: inner }, Span.new(tok.span.start, end_off), first_tok, p.pos)
+        },
+        .Rec => {
+            let _ = p.bump_raw()
+            let _ = p.expect_tok(src, .LBrace)
+            let res: (Vec<Entry>, u64) = p.parse_entries(src, .RBrace)
+            p.alloc(
+                .AttrSet { is_rec: true, entries: res.0 },
+                Span.new(tok.span.start, res.1),
+                first_tok,
+                p.pos,
+            )
+        },
+        .LBrace => {
+            if p.looks_like_pattern() {
+                let _ = p.bump_raw()
+                let pat: Pattern = p.parse_pattern(src, tok.span, move Option<str>.None, .None)
+                let _ = p.expect_tok(src, .Colon)
+                let body: ExprId = p.parse_expr(src)
+                let body_end: u64 = match p.nodes.get_view(body.idx) {
+                    .Some(bn) => bn.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                p.alloc(
+                    .Lambda { param: .Pattern { pat }, body },
+                    Span.new(tok.span.start, body_end),
+                    first_tok,
+                    p.pos,
+                )
+            } else {
+                let _ = p.bump_raw()
+                let res: (Vec<Entry>, u64) = p.parse_entries(src, .RBrace)
+                p.alloc(
+                    .AttrSet { is_rec: false, entries: res.0 },
+                    Span.new(tok.span.start, res.1),
+                    first_tok,
+                    p.pos,
+                )
+            }
+        },
+        .LBrack => {
+            let _ = p.bump_raw()
+            let items: Vec<ExprId> = []
+            while true {
+                let before_pos: u64 = p.pos
+                match p.peek() {
+                    .None => break,
+                    .Some(.RBrack) => break,
+                    .Some(_) => {
+                        let item: ExprId = p.parse_simple(src)
+                        items.push(item)
+                    },
+                }
+                if p.pos == before_pos {
+                    break
+                }
+            }
+            let end_off: u64 = match p.expect_tok(src, .RBrack) {
+                .Some(rb) => rb.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.List { items }, Span.new(tok.span.start, end_off), first_tok, p.pos)
+        },
+        .StringStart => p.parse_string(src),
+        .PathAbs | .PathRel | .PathHome | .PathSearch => p.parse_path(src),
+        .Integer => {
+            let _ = p.bump_raw()
+            let raw: str = tok.text(src).to_owned()
+            let value: Option<i64> = parse_nix_int(raw)
+            p.alloc(.Literal { lit: .Int { raw, value } }, tok.span, first_tok, p.pos)
+        },
+        .Float => {
+            let _ = p.bump_raw()
+            let raw: str = tok.text(src).to_owned()
+            p.alloc(.Literal { lit: .Float { raw } }, tok.span, first_tok, p.pos)
+        },
+        .Uri => {
+            let _ = p.bump_raw()
+            let raw: str = tok.text(src).to_owned()
+            p.alloc(.Literal { lit: .Uri { raw } }, tok.span, first_tok, p.pos)
+        },
+        .Ident => {
+            let name: str = tok.text(src).to_owned()
+            match p.peek_ahead(1u64) {
+                .Some(.Colon) => {
+                    let _ = p.bump_raw()
+                    let _ = p.expect_tok(src, .Colon)
+                    let body: ExprId = p.parse_expr(src)
+                    let body_end: u64 = match p.nodes.get_view(body.idx) {
+                        .Some(bn) => bn.span.end,
+                        .None => p.prev_end_offset(),
+                    }
+                    p.alloc(
+                        .Lambda { param: .Ident { name, span: tok.span }, body },
+                        Span.new(tok.span.start, body_end),
+                        first_tok,
+                        p.pos,
+                    )
+                },
+                .Some(.At) => {
+                    let _ = p.bump_raw()
+                    let _ = p.expect_tok(src, .At)
+                    let lb_span: Span = match p.expect_tok(src, .LBrace) {
+                        .Some(lb) => lb.span,
+                        .None => tok.span,
+                    }
+                    let pat: Pattern = p.parse_pattern(src, lb_span, move Option<str>.Some(name), .Some(tok.span))
+                    let _ = p.expect_tok(src, .Colon)
+                    let body: ExprId = p.parse_expr(src)
+                    let body_end: u64 = match p.nodes.get_view(body.idx) {
+                        .Some(bn) => bn.span.end,
+                        .None => p.prev_end_offset(),
+                    }
+                    p.alloc(
+                        .Lambda { param: .Pattern { pat }, body },
+                        Span.new(tok.span.start, body_end),
+                        first_tok,
+                        p.pos,
+                    )
+                },
+                _ => {
+                    let _ = p.bump_raw()
+                    if name == "__curPos" {
+                        p.alloc(.CurPos, tok.span, first_tok, p.pos)
+                    } else {
+                        p.alloc(.Ident { name }, tok.span, first_tok, p.pos)
+                    }
+                },
+            }
+        },
+        .CurPos => {
+            let _ = p.bump_raw()
+            p.alloc(.CurPos, tok.span, first_tok, p.pos)
+        },
+        _ => {
+            let _ = p.bump_raw()
+            let msg: str = "unexpected ${tok.kind.name()}, expected expression"
+            p.push_error(src, .UnexpectedWanted, tok.span, msg.clone())
+            p.make_error_expr(tok.span, first_tok, p.pos, move msg)
+        },
+    }
+
+    // Postfix `.attrpath [or default]` or Nix's contextual `or`-as-ident application quirk.
+    if p.peek() == .Some(.Dot) {
+        let _ = p.bump_raw()
+        let path: Attrpath = p.parse_attrpath(src)
+        let end_off: u64 = path.span.end
+        let default_expr: Option<ExprId> = if p.peek() == .Some(.Or) {
+            let _ = p.bump_raw()
+            let def: ExprId = p.parse_simple(src)
+            if p.nodes.get_view(def.idx) is .Some(dn) {
+                end_off = dn.span.end
+            }
+            .Some(def)
+        } else {
+            .None
+        }
+        let start_off: u64 = match p.nodes.get_view(primary.idx) {
+            .Some(pn) => pn.span.start,
+            .None => tok.span.start,
+        }
+        return p.alloc(
+            .Select { target: primary, path, default_expr },
+            Span.new(start_off, end_off),
+            first_tok,
+            p.pos,
+        )
+    }
+
+    if p.peek() == .Some(.Or) {
+        let or_first: u64 = p.pos
+        if p.bump_raw() is .Some(or_tok) {
+            let or_id: ExprId = p.alloc(.Ident { name: "or" }, or_tok.span, or_first, p.pos)
+            let start_off: u64 = match p.nodes.get_view(primary.idx) {
+                .Some(pn) => pn.span.start,
+                .None => tok.span.start,
+            }
+            return p.alloc(
+                .Apply { func: primary, arg: or_id },
+                Span.new(start_off, or_tok.span.end),
+                first_tok,
+                p.pos,
+            )
+        }
+    }
+
+    primary
+}
+
+priv fn Parser.parse_fn(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_simple(src)
+    while true {
+        let before_pos: u64 = p.pos
+        match p.peek() {
+            .Some(k) if k.is_fn_arg() => {
+                let arg: ExprId = p.parse_simple(src)
+                let start_off: u64 = match p.nodes.get_view(acc.idx) {
+                    .Some(an) => an.span.start,
+                    .None => 0u64,
+                }
+                let end_off: u64 = match p.nodes.get_view(arg.idx) {
+                    .Some(bn) => bn.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                acc = p.alloc(.Apply { func: acc, arg }, Span.new(start_off, end_off), first_tok, p.pos)
+            },
+            _ => break,
+        }
+        if p.pos == before_pos {
+            break
+        }
+    }
+    acc
+}
+
+priv fn Parser.parse_negate(mut p: Parser, src: str) -> ExprId {
+    let ops: Vec<(Span, u64)> = []
+    while p.peek() == .Some(.Sub) {
+        let ftok: u64 = p.pos
+        if p.bump_raw() is .Some(t) {
+            ops.push((t.span, ftok))
+        }
+    }
+    let acc: ExprId = p.parse_fn(src)
+    let i: u64 = ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let op_info: (Span, u64) = ops[i]
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(an) => an.span.end,
+            .None => op_info.0.end,
+        }
+        acc = p.alloc(.UnaryOp { op: .Negate, expr: acc }, Span.new(op_info.0.start, end_off), op_info.1, p.pos)
+    }
+    acc
+}
+
+priv fn Parser.parse_hasattr(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_negate(src)
+    while p.peek() == .Some(.Question) {
+        let _ = p.bump_raw()
+        let path: Attrpath = p.parse_attrpath(src)
+        let path_end: u64 = path.span.end
+        let start_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(an) => an.span.start,
+            .None => 0u64,
+        }
+        acc = p.alloc(
+            .HasAttr { target: acc, path },
+            Span.new(start_off, path_end),
+            first_tok,
+            p.pos,
+        )
+    }
+    acc
+}
+
+priv fn Parser.parse_concat(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let items: Vec<(ExprId, u64)> = []
+    let first_tok: u64 = p.pos
+    items.push((p.parse_hasattr(src), first_tok))
+    while p.peek() == .Some(.Concat) {
+        let _ = p.bump_raw()
+        p.skip_trivia()
+        let ft: u64 = p.pos
+        items.push((p.parse_hasattr(src), ft))
+    }
+    let idx: u64 = items.len() - 1u64
+    let acc: ExprId = items[idx].0
+    while idx > 0u64 {
+        idx -= 1u64
+        let lhs_info: (ExprId, u64) = items[idx]
+        let start_off: u64 = match p.nodes.get_view(lhs_info.0.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(
+            .BinOp { op: .Concat, lhs: lhs_info.0, rhs: acc },
+            Span.new(start_off, end_off),
+            lhs_info.1,
+            p.pos,
+        )
+    }
+    acc
+}
+
+priv fn Parser.parse_mul(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_concat(src)
+    while true {
+        let op: Option<BinOpKind> = match p.peek() {
+            .Some(.Mul) => .Some(.Mul),
+            .Some(.Div) => .Some(.Div),
+            _ => .None,
+        }
+        match op {
+            .Some(bop) => {
+                let _ = p.bump_raw()
+                let rhs: ExprId = p.parse_concat(src)
+                let start_off: u64 = match p.nodes.get_view(acc.idx) {
+                    .Some(ln) => ln.span.start,
+                    .None => 0u64,
+                }
+                let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+                    .Some(rn) => rn.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                acc = p.alloc(.BinOp { op: bop, lhs: acc, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+            },
+            .None => break,
+        }
+    }
+    acc
+}
+
+priv fn Parser.parse_add(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_mul(src)
+    while true {
+        let op: Option<BinOpKind> = match p.peek() {
+            .Some(.Add) => .Some(.Add),
+            .Some(.Sub) => .Some(.Sub),
+            _ => .None,
+        }
+        match op {
+            .Some(bop) => {
+                let _ = p.bump_raw()
+                let rhs: ExprId = p.parse_mul(src)
+                let start_off: u64 = match p.nodes.get_view(acc.idx) {
+                    .Some(ln) => ln.span.start,
+                    .None => 0u64,
+                }
+                let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+                    .Some(rn) => rn.span.end,
+                    .None => p.prev_end_offset(),
+                }
+                acc = p.alloc(.BinOp { op: bop, lhs: acc, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+            },
+            .None => break,
+        }
+    }
+    acc
+}
+
+priv fn Parser.parse_invert(mut p: Parser, src: str) -> ExprId {
+    let ops: Vec<(Span, u64)> = []
+    while p.peek() == .Some(.Invert) {
+        let ftok: u64 = p.pos
+        if p.bump_raw() is .Some(t) {
+            ops.push((t.span, ftok))
+        }
+    }
+    let acc: ExprId = p.parse_add(src)
+    let i: u64 = ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        let op_info: (Span, u64) = ops[i]
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(an) => an.span.end,
+            .None => op_info.0.end,
+        }
+        acc = p.alloc(.UnaryOp { op: .Invert, expr: acc }, Span.new(op_info.0.start, end_off), op_info.1, p.pos)
+    }
+    acc
+}
+
+priv fn Parser.parse_merge(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let items: Vec<(ExprId, u64)> = []
+    let first_tok: u64 = p.pos
+    items.push((p.parse_invert(src), first_tok))
+    while p.peek() == .Some(.Update) {
+        let _ = p.bump_raw()
+        p.skip_trivia()
+        let ft: u64 = p.pos
+        items.push((p.parse_invert(src), ft))
+    }
+    let idx: u64 = items.len() - 1u64
+    let acc: ExprId = items[idx].0
+    while idx > 0u64 {
+        idx -= 1u64
+        let lhs_info: (ExprId, u64) = items[idx]
+        let start_off: u64 = match p.nodes.get_view(lhs_info.0.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(
+            .BinOp { op: .Update, lhs: lhs_info.0, rhs: acc },
+            Span.new(start_off, end_off),
+            lhs_info.1,
+            p.pos,
+        )
+    }
+    acc
+}
+
+priv fn Parser.parse_compare(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let lhs: ExprId = p.parse_merge(src)
+    let op: Option<BinOpKind> = match p.peek() {
+        .Some(.Less) => .Some(.Less),
+        .Some(.LessOrEq) => .Some(.LessOrEq),
+        .Some(.More) => .Some(.More),
+        .Some(.MoreOrEq) => .Some(.MoreOrEq),
+        _ => .None,
+    }
+    match op {
+        .Some(bop) => {
+            let _ = p.bump_raw()
+            let rhs: ExprId = p.parse_merge(src)
+            let start_off: u64 = match p.nodes.get_view(lhs.idx) {
+                .Some(ln) => ln.span.start,
+                .None => 0u64,
+            }
+            let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+                .Some(rn) => rn.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.BinOp { op: bop, lhs, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+        },
+        .None => lhs,
+    }
+}
+
+priv fn Parser.parse_equal(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let lhs: ExprId = p.parse_compare(src)
+    let op: Option<BinOpKind> = match p.peek() {
+        .Some(.Equal) => .Some(.Equal),
+        .Some(.NotEqual) => .Some(.NotEqual),
+        _ => .None,
+    }
+    match op {
+        .Some(bop) => {
+            let _ = p.bump_raw()
+            let rhs: ExprId = p.parse_compare(src)
+            let start_off: u64 = match p.nodes.get_view(lhs.idx) {
+                .Some(ln) => ln.span.start,
+                .None => 0u64,
+            }
+            let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+                .Some(rn) => rn.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.BinOp { op: bop, lhs, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+        },
+        .None => lhs,
+    }
+}
+
+priv fn Parser.parse_and(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_equal(src)
+    while p.peek() == .Some(.AndAnd) {
+        let _ = p.bump_raw()
+        let rhs: ExprId = p.parse_equal(src)
+        let start_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(.BinOp { op: .And, lhs: acc, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+    }
+    acc
+}
+
+priv fn Parser.parse_or(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_and(src)
+    while p.peek() == .Some(.OrOr) {
+        let _ = p.bump_raw()
+        let rhs: ExprId = p.parse_and(src)
+        let start_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(.BinOp { op: .Or, lhs: acc, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+    }
+    acc
+}
+
+priv fn Parser.parse_implication(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let items: Vec<(ExprId, u64)> = []
+    let first_tok: u64 = p.pos
+    items.push((p.parse_or(src), first_tok))
+    while p.peek() == .Some(.Implication) {
+        let _ = p.bump_raw()
+        p.skip_trivia()
+        let ft: u64 = p.pos
+        items.push((p.parse_or(src), ft))
+    }
+    let idx: u64 = items.len() - 1u64
+    let acc: ExprId = items[idx].0
+    while idx > 0u64 {
+        idx -= 1u64
+        let lhs_info: (ExprId, u64) = items[idx]
+        let start_off: u64 = match p.nodes.get_view(lhs_info.0.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(
+            .BinOp { op: .Implication, lhs: lhs_info.0, rhs: acc },
+            Span.new(start_off, end_off),
+            lhs_info.1,
+            p.pos,
+        )
+    }
+    acc
+}
+
+priv fn Parser.parse_pipe_right(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    let acc: ExprId = p.parse_implication(src)
+    while p.peek() == .Some(.PipeRight) {
+        let _ = p.bump_raw()
+        let rhs: ExprId = p.parse_implication(src)
+        let start_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(rhs.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(.BinOp { op: .PipeRight, lhs: acc, rhs }, Span.new(start_off, end_off), first_tok, p.pos)
+    }
+    acc
+}
+
+priv fn Parser.parse_pipe_left(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let items: Vec<(ExprId, u64)> = []
+    let first_tok: u64 = p.pos
+    items.push((p.parse_pipe_right(src), first_tok))
+    while p.peek() == .Some(.PipeLeft) {
+        let _ = p.bump_raw()
+        p.skip_trivia()
+        let ft: u64 = p.pos
+        items.push((p.parse_pipe_right(src), ft))
+    }
+    let idx: u64 = items.len() - 1u64
+    let acc: ExprId = items[idx].0
+    while idx > 0u64 {
+        idx -= 1u64
+        let lhs_info: (ExprId, u64) = items[idx]
+        let start_off: u64 = match p.nodes.get_view(lhs_info.0.idx) {
+            .Some(ln) => ln.span.start,
+            .None => 0u64,
+        }
+        let end_off: u64 = match p.nodes.get_view(acc.idx) {
+            .Some(rn) => rn.span.end,
+            .None => p.prev_end_offset(),
+        }
+        acc = p.alloc(
+            .BinOp { op: .PipeLeft, lhs: lhs_info.0, rhs: acc },
+            Span.new(start_off, end_off),
+            lhs_info.1,
+            p.pos,
+        )
+    }
+    acc
+}
+
+priv fn Parser.parse_expr(mut p: Parser, src: str) -> ExprId {
+    if !p.enter_depth(src) {
+        let off: u64 = p.eof_offset(src)
+        return p.make_error_expr(Span.new(off, off), p.pos, p.pos, "recursion limit exceeded")
+    }
+    let out: ExprId = p.parse_expr_inner(src)
+    p.leave_depth()
+    out
+}
+
+priv fn Parser.parse_expr_inner(mut p: Parser, src: str) -> ExprId {
+    p.skip_trivia()
+    let first_tok: u64 = p.pos
+    match p.peek_token() {
+        .Some(tok) if tok.kind == .Let => {
+            let _ = p.bump_raw()
+            if p.peek() == .Some(.LBrace) {
+                let _ = p.bump_raw()
+                let res: (Vec<Entry>, u64) = p.parse_entries(src, .RBrace)
+                p.alloc(
+                    .LegacyLet { entries: res.0 },
+                    Span.new(tok.span.start, res.1),
+                    first_tok,
+                    p.pos,
+                )
+            } else {
+                let res: (Vec<Entry>, u64) = p.parse_entries(src, .In)
+                let body: ExprId = p.parse_expr(src)
+                let end_off: u64 = match p.nodes.get_view(body.idx) {
+                    .Some(bn) => bn.span.end,
+                    .None => res.1,
+                }
+                p.alloc(
+                    .LetIn { entries: res.0, body },
+                    Span.new(tok.span.start, end_off),
+                    first_tok,
+                    p.pos,
+                )
+            }
+        },
+        .Some(tok) if tok.kind == .With => {
+            let _ = p.bump_raw()
+            let env: ExprId = p.parse_expr(src)
+            let _ = p.expect_tok(src, .Semicolon)
+            let body: ExprId = p.parse_expr(src)
+            let end_off: u64 = match p.nodes.get_view(body.idx) {
+                .Some(bn) => bn.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.With { env, body }, Span.new(tok.span.start, end_off), first_tok, p.pos)
+        },
+        .Some(tok) if tok.kind == .If => {
+            let _ = p.bump_raw()
+            let cond: ExprId = p.parse_expr(src)
+            let _ = p.expect_tok(src, .Then)
+            let then_branch: ExprId = p.parse_expr(src)
+            let _ = p.expect_tok(src, .Else)
+            let else_branch: ExprId = p.parse_expr(src)
+            let end_off: u64 = match p.nodes.get_view(else_branch.idx) {
+                .Some(en) => en.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(
+                .IfElse { cond, then_branch, else_branch },
+                Span.new(tok.span.start, end_off),
+                first_tok,
+                p.pos,
+            )
+        },
+        .Some(tok) if tok.kind == .Assert => {
+            let _ = p.bump_raw()
+            let cond: ExprId = p.parse_expr(src)
+            let _ = p.expect_tok(src, .Semicolon)
+            let body: ExprId = p.parse_expr(src)
+            let end_off: u64 = match p.nodes.get_view(body.idx) {
+                .Some(bn) => bn.span.end,
+                .None => p.prev_end_offset(),
+            }
+            p.alloc(.Assert { cond, body }, Span.new(tok.span.start, end_off), first_tok, p.pos)
+        },
+        _ => p.parse_pipe_left(src),
+    }
+}
+
+/// Parse a Nix source string with a custom maximum recursion depth, returning both the arena AST
+/// and any recovered lexical/syntactic diagnostics.
+pub fn parse_with_depth(src: str, max_depth: u64) -> ParseResult {
+    let lex: LexResult = tokenize_with_depth(src, max_depth)
+    let p: Parser = Parser.new(move lex.tokens, move lex.errors, max_depth)
+    let root: ExprId = p.parse_expr(src)
+    p.skip_trivia()
+    if p.pos < p.tokens.len() {
+        let extra_start: u64 = p.tokens[p.pos].span.start
+        let extra_end: u64 = p.tokens[p.tokens.len() - 1u64].span.end
+        p.push_error(
+            src,
+            .UnexpectedExtra,
+            Span.new(extra_start, extra_end),
+            "unexpected trailing token(s) after root expression",
+        )
+    }
+    let tree: NixTree = NixTree {
+        src: src.clone(),
+        tokens: p.tokens,
+        nodes: p.nodes,
+        root,
+    }
+    ParseResult { tree, errors: p.errors }
+}
+
+/// Parse a Nix source string resiliently (`rnix::Root::parse` equivalent), returning a lossless AST
+/// plus all recovered diagnostics.
+pub fn parse(src: str) -> ParseResult {
+    parse_with_depth(src, MAX_DEPTH)
+}
+
+/// Parse a Nix source string strictly, failing on the first lexical or syntactic error.
+pub fn parse_strict(src: str) -> NixTree fails { NixError } {
+    parse(src).ok()?
+}
+
+/// Parse arbitrary raw bytes without trapping; invalid UTF-8 is decoded lossily and reported as `.InvalidUtf8`.
+pub fn parse_bytes(bytes: [u8]) -> ParseResult {
+    let utf8_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    match utf8_res {
+        .Ok(s) => parse(s),
+        .Err(_) => {
+            let lossy: str = std.text.from_utf8_lossy(bytes)
+            let res: ParseResult = parse(lossy)
+            let errs: Vec<NixError> = [NixError.new(
+                .InvalidUtf8,
+                Span.new(0u64, bytes.len()),
+                1u64,
+                1u64,
+                "input bytes contain invalid UTF-8",
+            )]
+            for e in move res.errors {
+                errs.push(move e)
+            }
+            ParseResult { tree: res.tree, errors: errs }
+        },
+    }
+}

@@ -1,0 +1,1043 @@
+/// Lossless Nix Expression Language lexer with full interpolation context stack.
+///
+/// Mirrors `NixOS/rnix-parser`'s `tokenizer.rs` semantics including:
+/// - `# ...` line comments and `/* ... */` block comments
+/// - Lossless whitespace and trivia preservation with byte spans and 1-based `(line, col)`
+/// - Nested `${...}` interpolation inside `"..."`, `''...''`, and `./foo/${bar}/baz` paths
+/// - Indented string escape sequences (`'''`, `''$`, `''\<char>`) and regular string escapes
+/// - Absolute (`/a`), relative (`./a`, `a/b`), home (`~/a`), and search (`<nixpkgs>`) paths
+/// - Nix URIs (`https://...`, `git+ssh://...`) and leading-zero integer/float edge cases
+/// - Bounded nesting depth (`MAX_DEPTH = 128`) without panicking or trapping
+namespace rnix
+
+/// Default maximum nesting depth for lexer context stack and parser recursion.
+pub const MAX_DEPTH: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+priv enum IdentHint {
+    None,
+    PathRel,
+    PathAbs,
+    PathHome,
+    PathSearch,
+    Uri,
+}
+
+@derive(Copy, Eq, Show)
+priv enum LexContext {
+    StringBody { multiline: bool },
+    StringEnd,
+    Interpol { brackets: u64 },
+    InterpolStart,
+    Path { kind: TokenKind },
+}
+
+@derive(Copy, Eq, Show)
+priv struct Cursor {
+    pos: u64,
+    line: u64,
+    col: u64,
+}
+
+/// Output of `tokenize_with_errors`: lossless token stream covering `[0..src.len()]` plus any lexer diagnostics.
+pub struct LexResult {
+    pub tokens: Vec<Token>,
+    pub errors: Vec<NixError>,
+}
+
+priv struct Lexer {
+    state: Cursor,
+    ctx: Vec<LexContext>,
+    errors: Vec<NixError>,
+    max_depth: u64,
+    depth_exceeded: bool,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_path_byte(b: u8) -> bool {
+    is_ascii_alpha(b)
+        || is_ascii_digit(b)
+        || b == 47u8 // '/'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+        || b == 43u8 // '+'
+        || b == 45u8 // '-'
+}
+
+priv fn is_valid_uri_byte(b: u8) -> bool {
+    b == 37u8 // '%'
+        || b == 63u8 // '?'
+        || b == 58u8 // ':'
+        || b == 64u8 // '@'
+        || b == 38u8 // '&'
+        || b == 61u8 // '='
+        || b == 36u8 // '$'
+        || b == 44u8 // ','
+        || b == 33u8 // '!'
+        || b == 126u8 // '~'
+        || b == 42u8 // '*'
+        || b == 39u8 // '\''
+        || is_valid_path_byte(b)
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 // '_'
+}
+
+priv fn is_ident_cont_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 45u8 || b == 39u8
+}
+
+priv fn is_whitespace_scalar(cp: u32) -> bool {
+    cp == 32u32
+        || (cp >= 9u32 && cp <= 13u32)
+        || cp == 0x85u32
+        || cp == 0xA0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn decode_at(src: str, pos: u64) -> (u32, u64) {
+    if pos >= src.len() {
+        return (0u32, 0u64)
+    }
+    let b: u8 = src.byte(pos)
+    if b < 0x80u8 {
+        return (b.to_u32(), 1u64)
+    }
+    let d: std.text.Decoded = std.text.decode_char_bounded(src, pos, src.len())
+    let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+    let cp: u32 = d.c
+    (cp, step)
+}
+
+priv fn starts_with_at(src: str, pos: u64, pat: str) -> bool {
+    let plen: u64 = pat.len()
+    if pos + plen > src.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if src.byte(pos + i) != pat.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn slice_contains_double_slash(src: str, start: u64, end: u64) -> bool {
+    if end <= start + 1u64 {
+        return false
+    }
+    let i: u64 = start
+    while i + 1u64 < end {
+        if src.byte(i) == 47u8 && src.byte(i + 1u64) == 47u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn Lexer.new(max_depth: u64) -> Lexer {
+    Lexer {
+        state: Cursor { pos: 0u64, line: 1u64, col: 1u64 },
+        ctx: [],
+        errors: [],
+        max_depth,
+        depth_exceeded: false,
+    }
+}
+
+priv fn Lexer.eof(lx: Lexer, src: str) -> bool {
+    lx.state.pos >= src.len()
+}
+
+priv fn Lexer.peek_byte(lx: Lexer, src: str) -> Option<u8> {
+    if lx.state.pos < src.len() {
+        .Some(src.byte(lx.state.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn Lexer.peek_byte_at(lx: Lexer, src: str, offset: u64) -> Option<u8> {
+    let idx: u64 = lx.state.pos + offset
+    if idx < src.len() {
+        .Some(src.byte(idx))
+    } else {
+        .None
+    }
+}
+
+priv fn Lexer.bump_char(mut lx: Lexer, src: str) -> Option<u32> {
+    if lx.state.pos >= src.len() {
+        return .None
+    }
+    let dec: (u32, u64) = decode_at(src, lx.state.pos)
+    let cp: u32 = dec.0
+    let step: u64 = dec.1
+    lx.state.pos += step
+    if cp == 10u32 {
+        lx.state.line += 1u64
+        lx.state.col = 1u64
+    } else {
+        lx.state.col += 1u64
+    }
+    .Some(cp)
+}
+
+priv fn Lexer.starts_with_bump(mut lx: Lexer, src: str, pat: str) -> bool {
+    if !starts_with_at(src, lx.state.pos, pat) {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = pat.len()
+    while i < n {
+        let b: u8 = src.byte(lx.state.pos)
+        lx.state.pos += 1u64
+        if b == 10u8 {
+            lx.state.line += 1u64
+            lx.state.col = 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            lx.state.col += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn Lexer.push_ctx(mut lx: Lexer, src: str, c: LexContext) -> bool {
+    if lx.ctx.len() >= lx.max_depth {
+        if !lx.depth_exceeded {
+            lx.depth_exceeded = true
+            let sp: Span = Span.new(lx.state.pos, src.len())
+            lx.errors.push(NixError.new(
+                .RecursionLimitExceeded,
+                sp,
+                lx.state.line,
+                lx.state.col,
+                "lexer interpolation/string nesting exceeded maximum depth (${lx.max_depth})",
+            ))
+        }
+        return false
+    }
+    lx.ctx.push(c)
+    true
+}
+
+priv fn Lexer.pop_ctx(mut lx: Lexer) {
+    if lx.ctx.len() > 0u64 {
+        let _ = lx.ctx.pop() ?? .StringEnd
+    }
+}
+
+priv fn Lexer.consume_whitespace(mut lx: Lexer, src: str) -> u64 {
+    let start: u64 = lx.state.pos
+    while lx.state.pos < src.len() {
+        let dec: (u32, u64) = decode_at(src, lx.state.pos)
+        if !is_whitespace_scalar(dec.0) {
+            break
+        }
+        let _ = lx.bump_char(src)
+    }
+    lx.state.pos - start
+}
+
+priv fn Lexer.consume_digits(mut lx: Lexer, src: str) -> u64 {
+    let start: u64 = lx.state.pos
+    while lx.state.pos < src.len() {
+        let b: u8 = src.byte(lx.state.pos)
+        if !is_ascii_digit(b) {
+            break
+        }
+        lx.state.pos += 1u64
+        lx.state.col += 1u64
+    }
+    lx.state.pos - start
+}
+
+priv fn Lexer.consume_path_bytes(mut lx: Lexer, src: str) -> u64 {
+    let start: u64 = lx.state.pos
+    while lx.state.pos < src.len() {
+        let b: u8 = src.byte(lx.state.pos)
+        if !is_valid_path_byte(b) {
+            break
+        }
+        lx.state.pos += 1u64
+        lx.state.col += 1u64
+    }
+    lx.state.pos - start
+}
+
+priv fn Lexer.consume_to_eof(mut lx: Lexer, src: str) {
+    while lx.state.pos < src.len() {
+        let _ = lx.bump_char(src)
+    }
+}
+
+priv fn Lexer.consume_scientific(mut lx: Lexer, src: str, start: Cursor) -> TokenKind {
+    if lx.peek_byte(src) is .Some(b) {
+        if b == 101u8 || b == 69u8 { // 'e' | 'E'
+            let _ = lx.bump_char(src)
+            if lx.peek_byte(src) is .Some(sign) {
+                if sign == 45u8 || sign == 43u8 { // '-' | '+'
+                    let _ = lx.bump_char(src)
+                }
+            }
+            if lx.consume_digits(src) == 0u64 {
+                lx.errors.push(NixError.new(
+                    .InvalidToken,
+                    Span.new(start.pos, lx.state.pos),
+                    start.line,
+                    start.col,
+                    "invalid floating-point exponent",
+                ))
+                return .Error
+            }
+        }
+    }
+    .Float
+}
+
+priv fn Lexer.next_string(mut lx: Lexer, src: str, multiline: bool) -> TokenKind {
+    let tok_start: Cursor = lx.state
+    while true {
+        let step_start: Cursor = lx.state
+        let ch: Option<u32> = lx.bump_char(src)
+        match ch {
+            .None => {
+                lx.pop_ctx()
+                lx.errors.push(NixError.new(
+                    .UnterminatedString,
+                    Span.new(tok_start.pos, lx.state.pos),
+                    tok_start.line,
+                    tok_start.col,
+                    if multiline { "unterminated indented string literal" } else { "unterminated string literal" },
+                ))
+                return .Error
+            },
+            .Some(34u32) if !multiline => { // '"'
+                lx.state = step_start
+                lx.pop_ctx()
+                let _ = lx.push_ctx(src, .StringEnd)
+                return .StringContent
+            },
+            .Some(92u32) if !multiline => { // '\\'
+                if lx.bump_char(src) is .None {
+                    lx.pop_ctx()
+                    lx.errors.push(NixError.new(
+                        .UnterminatedString,
+                        Span.new(tok_start.pos, lx.state.pos),
+                        tok_start.line,
+                        tok_start.col,
+                        "unterminated string escape sequence",
+                    ))
+                    return .Error
+                }
+            },
+            .Some(39u32) if multiline => { // '\''
+                match lx.peek_byte(src) {
+                    .None => {
+                        lx.pop_ctx()
+                        lx.errors.push(NixError.new(
+                            .UnterminatedString,
+                            Span.new(tok_start.pos, lx.state.pos),
+                            tok_start.line,
+                            tok_start.col,
+                            "unterminated indented string literal",
+                        ))
+                        return .Error
+                    },
+                    .Some(39u8) => {
+                        let _ = lx.bump_char(src)
+                        match lx.peek_byte(src) {
+                            .Some(39u8) | .Some(36u8) => { // ''' or ''$
+                                let _ = lx.bump_char(src)
+                            },
+                            .Some(92u8) => { // ''\
+                                let _ = lx.bump_char(src)
+                                if lx.bump_char(src) is .None {
+                                    lx.pop_ctx()
+                                    lx.errors.push(NixError.new(
+                                        .UnterminatedString,
+                                        Span.new(tok_start.pos, lx.state.pos),
+                                        tok_start.line,
+                                        tok_start.col,
+                                        "unterminated indented string escape sequence",
+                                    ))
+                                    return .Error
+                                }
+                            },
+                            _ => {
+                                lx.state = step_start
+                                lx.pop_ctx()
+                                let _ = lx.push_ctx(src, .StringEnd)
+                                return .StringContent
+                            },
+                        }
+                    },
+                    .Some(_) => (),
+                }
+            },
+            .Some(36u32) => { // '$'
+                match lx.peek_byte(src) {
+                    .Some(36u8) => { // '$$'
+                        let _ = lx.bump_char(src)
+                    },
+                    .Some(123u8) => { // '${'
+                        lx.state = step_start
+                        if !lx.push_ctx(src, .InterpolStart) {
+                            lx.consume_to_eof(src)
+                            return .Error
+                        }
+                        return .StringContent
+                    },
+                    _ => (),
+                }
+            },
+            .Some(_) => (),
+        }
+    }
+    .Error
+}
+
+priv fn Lexer.check_path_since(mut lx: Lexer, src: str, past: Cursor, kind: TokenKind) -> TokenKind {
+    let _ = lx.consume_path_bytes(src)
+    if starts_with_at(src, lx.state.pos, "$${") {
+        if !lx.push_ctx(src, .InterpolStart) {
+            lx.consume_to_eof(src)
+            return .Error
+        }
+        kind
+    } else if (lx.state.pos > past.pos && src.byte(lx.state.pos - 1u64) == 47u8)
+        || slice_contains_double_slash(src, past.pos, lx.state.pos)
+    {
+        lx.pop_ctx()
+        lx.errors.push(NixError.new(
+            .InvalidToken,
+            Span.new(past.pos, lx.state.pos),
+            past.line,
+            past.col,
+            "invalid path literal (trailing slash or empty segment)",
+        ))
+        .Error
+    } else {
+        lx.pop_ctx()
+        kind
+    }
+}
+
+priv fn Lexer.classify_keyword(src: str, start: u64, end: u64) -> TokenKind {
+    let w: view str = src[start..end]
+    match w {
+        "assert" => .Assert,
+        "else" => .Else,
+        "if" => .If,
+        "in" => .In,
+        "inherit" => .Inherit,
+        "let" => .Let,
+        "or" => .Or,
+        "rec" => .Rec,
+        "then" => .Then,
+        "with" => .With,
+        _ => .Ident,
+    }
+}
+
+priv fn Lexer.detect_ident_hint(lx: Lexer, src: str) -> IdentHint {
+    let b0: Option<u8> = lx.peek_byte(src)
+    if b0 is .Some(47u8) { // '/'
+        if starts_with_at(src, lx.state.pos, "//") {
+            return .None
+        }
+        if starts_with_at(src, lx.state.pos, "/$${") {
+            return .PathAbs
+        }
+        if lx.peek_byte_at(src, 1u64) is .Some(b1) {
+            if is_valid_path_byte(b1) && b1 != 42u8 { // not '*'
+                return .PathAbs
+            }
+        }
+        return .None
+    }
+    if b0 is .Some(126u8) { // '~'
+        if lx.peek_byte_at(src, 1u64) is .Some(47u8) {
+            return .PathHome
+        }
+    }
+
+    let store_path: bool = b0 is .Some(60u8) // '<'
+    let scan: u64 = lx.state.pos
+    let contains_underscore: bool = false
+    while scan < src.len() {
+        let b: u8 = src.byte(scan)
+        let ok: bool = if b == 60u8 || b == 47u8 { // '<' | '/'
+            store_path
+        } else {
+            is_valid_path_byte(b)
+        }
+        if !ok {
+            break
+        }
+        if b == 95u8 {
+            contains_underscore = true
+        }
+        scan += 1u64
+    }
+
+    if scan >= src.len() {
+        return .None
+    }
+    let la1: u8 = src.byte(scan)
+    if la1 == 47u8 { // '/'
+        if scan + 1u64 >= src.len() {
+            return .None
+        }
+        let dec2: (u32, u64) = decode_at(src, scan + 1u64)
+        if dec2.0 == 47u32 || dec2.0 == 42u32 { // "//" or "/*"
+            return .None
+        }
+        if !is_whitespace_scalar(dec2.0) {
+            return .PathRel
+        }
+        return .None
+    }
+    if la1 == 62u8 { // '>'
+        return .PathSearch
+    }
+    if la1 == 58u8 { // ':'
+        if scan + 1u64 < src.len() {
+            let la2: u8 = src.byte(scan + 1u64)
+            if is_valid_uri_byte(la2) && !contains_underscore {
+                return .Uri
+            }
+        }
+    }
+    .None
+}
+
+priv fn Lexer.next_token(mut lx: Lexer, src: str) -> Option<Token> {
+    if lx.depth_exceeded {
+        if lx.eof(src) {
+            return .None
+        }
+        let start: Cursor = lx.state
+        lx.consume_to_eof(src)
+        return .Some(Token {
+            kind: .Error,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    // Handle active multi-token contexts (strings, interpolations, interpolated paths).
+    while lx.ctx.len() > 0u64 {
+        let top: LexContext = lx.ctx[lx.ctx.len() - 1u64]
+        let start: Cursor = lx.state
+        match top {
+            .InterpolStart => {
+                lx.pop_ctx()
+                if !lx.push_ctx(src, .Interpol { brackets: 0u64 }) {
+                    lx.consume_to_eof(src)
+                    return .Some(Token {
+                        kind: .Error,
+                        span: Span.new(start.pos, lx.state.pos),
+                        line: start.line,
+                        col: start.col,
+                    })
+                }
+                if lx.starts_with_bump(src, "$${") {
+                    return .Some(Token {
+                        kind: .InterpolStart,
+                        span: Span.new(start.pos, lx.state.pos),
+                        line: start.line,
+                        col: start.col,
+                    })
+                }
+                return .Some(Token {
+                    kind: .Error,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            },
+            .Path { kind: path_kind } => {
+                if path_kind == .PathSearch {
+                    if lx.peek_byte(src) is .Some(b) {
+                        if is_valid_path_byte(b) {
+                            let k: TokenKind = lx.check_path_since(src, start, path_kind)
+                            return .Some(Token {
+                                kind: k,
+                                span: Span.new(start.pos, lx.state.pos),
+                                line: start.line,
+                                col: start.col,
+                            })
+                        }
+                    }
+                    lx.pop_ctx()
+                } else if lx.starts_with_bump(src, "$${") {
+                    if !lx.push_ctx(src, .Interpol { brackets: 0u64 }) {
+                        lx.consume_to_eof(src)
+                        return .Some(Token {
+                            kind: .Error,
+                            span: Span.new(start.pos, lx.state.pos),
+                            line: start.line,
+                            col: start.col,
+                        })
+                    }
+                    return .Some(Token {
+                        kind: .InterpolStart,
+                        span: Span.new(start.pos, lx.state.pos),
+                        line: start.line,
+                        col: start.col,
+                    })
+                } else if lx.peek_byte(src) is .Some(b) {
+                    if is_valid_path_byte(b) {
+                        let k: TokenKind = lx.check_path_since(src, start, path_kind)
+                        return .Some(Token {
+                            kind: k,
+                            span: Span.new(start.pos, lx.state.pos),
+                            line: start.line,
+                            col: start.col,
+                        })
+                    } else {
+                        lx.pop_ctx()
+                    }
+                } else {
+                    lx.pop_ctx()
+                }
+            },
+            .StringBody { multiline } => {
+                let k: TokenKind = lx.next_string(src, multiline)
+                if lx.state.pos == start.pos {
+                    continue
+                }
+                return .Some(Token {
+                    kind: k,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            },
+            .StringEnd => {
+                lx.pop_ctx()
+                let ok: bool = match lx.peek_byte(src) {
+                    .Some(34u8) => {
+                        let _ = lx.bump_char(src)
+                        true
+                    },
+                    .Some(39u8) => {
+                        let _ = lx.bump_char(src)
+                        if lx.peek_byte(src) is .Some(39u8) {
+                            let _ = lx.bump_char(src)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    _ => false,
+                }
+                let k: TokenKind = if ok { .StringEnd } else { .Error }
+                return .Some(Token {
+                    kind: k,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            },
+            .Interpol { .. } => {
+                break
+            },
+        }
+    }
+
+    if lx.eof(src) {
+        return .None
+    }
+
+    let start: Cursor = lx.state
+
+    if lx.consume_whitespace(src) > 0u64 {
+        return .Some(Token {
+            kind: .Whitespace,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    if lx.peek_byte(src) is .Some(35u8) { // '#'
+        while lx.state.pos < src.len() && src.byte(lx.state.pos) != 10u8 {
+            let _ = lx.bump_char(src)
+        }
+        return .Some(Token {
+            kind: .Comment,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    if lx.starts_with_bump(src, "/*") {
+        while true {
+            while lx.state.pos < src.len() && src.byte(lx.state.pos) != 42u8 { // '*'
+                let _ = lx.bump_char(src)
+            }
+            if lx.bump_char(src) is .None {
+                lx.errors.push(NixError.new(
+                    .UnterminatedComment,
+                    Span.new(start.pos, lx.state.pos),
+                    start.line,
+                    start.col,
+                    "unterminated block comment",
+                ))
+                return .Some(Token {
+                    kind: .Error,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            }
+            if lx.peek_byte(src) is .Some(47u8) { // '/'
+                let _ = lx.bump_char(src)
+                return .Some(Token {
+                    kind: .Comment,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            }
+        }
+    }
+
+    if lx.starts_with_bump(src, "...") {
+        return .Some(Token {
+            kind: .Ellipsis,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    let hint: IdentHint = lx.detect_ident_hint(src)
+    let c_opt: Option<u32> = lx.bump_char(src)
+    let c: u32 = match c_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+
+    if c == 47u32 && lx.peek_byte(src) is .Some(47u8) { // "//"
+        let _ = lx.bump_char(src)
+        return .Some(Token {
+            kind: .Update,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    let is_path_start: bool = c == 126u32
+        || hint is .PathAbs | .PathRel
+        || (c == 47u32 && match lx.peek_byte(src) {
+            .Some(nb) => is_valid_path_byte(nb),
+            .None => false,
+        })
+
+    if is_path_start {
+        let token_kind: TokenKind = if c == 126u32 { // '~'
+            if lx.peek_byte(src) is .Some(47u8) {
+                let _ = lx.bump_char(src)
+                .PathHome
+            } else {
+                lx.errors.push(NixError.new(
+                    .InvalidToken,
+                    Span.new(start.pos, lx.state.pos),
+                    start.line,
+                    start.col,
+                    "expected '/' after '~' in home path literal",
+                ))
+                return .Some(Token {
+                    kind: .Error,
+                    span: Span.new(start.pos, lx.state.pos),
+                    line: start.line,
+                    col: start.col,
+                })
+            }
+        } else if c == 47u32 {
+            .PathAbs
+        } else {
+            .PathRel
+        }
+
+        if !lx.push_ctx(src, .Path { kind: token_kind }) {
+            lx.consume_to_eof(src)
+            return .Some(Token {
+                kind: .Error,
+                span: Span.new(start.pos, lx.state.pos),
+                line: start.line,
+                col: start.col,
+            })
+        }
+        let k: TokenKind = lx.check_path_since(src, start, token_kind)
+        return .Some(Token {
+            kind: k,
+            span: Span.new(start.pos, lx.state.pos),
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    let kind: TokenKind = if c == 61u32 { // '='
+        if lx.peek_byte(src) is .Some(61u8) {
+            let _ = lx.bump_char(src)
+            .Equal
+        } else {
+            .Assign
+        }
+    } else if c == 33u32 { // '!'
+        if lx.peek_byte(src) is .Some(61u8) {
+            let _ = lx.bump_char(src)
+            .NotEqual
+        } else {
+            .Invert
+        }
+    } else if c == 123u32 { // '{'
+        if lx.ctx.len() > 0u64 {
+            let last_idx: u64 = lx.ctx.len() - 1u64
+            if lx.ctx[last_idx] is .Interpol { brackets } {
+                lx.ctx[last_idx] = .Interpol { brackets: brackets + 1u64 }
+            }
+        }
+        .LBrace
+    } else if c == 125u32 { // '}'
+        if lx.ctx.len() > 0u64 {
+            let last_idx: u64 = lx.ctx.len() - 1u64
+            if lx.ctx[last_idx] is .Interpol { brackets } {
+                if brackets > 0u64 {
+                    lx.ctx[last_idx] = .Interpol { brackets: brackets - 1u64 }
+                    .RBrace
+                } else {
+                    lx.pop_ctx()
+                    .InterpolEnd
+                }
+            } else {
+                .RBrace
+            }
+        } else {
+            .RBrace
+        }
+    } else if c == 91u32 { // '['
+        .LBrack
+    } else if c == 93u32 { // ']'
+        .RBrack
+    } else if c == 64u32 { // '@'
+        .At
+    } else if c == 58u32 { // ':'
+        .Colon
+    } else if c == 44u32 { // ','
+        .Comma
+    } else if c == 46u32 { // '.'
+        if lx.peek_byte(src) is .Some(d) {
+            if is_ascii_digit(d) {
+                let _ = lx.consume_digits(src)
+                lx.consume_scientific(src, start)
+            } else {
+                .Dot
+            }
+        } else {
+            .Dot
+        }
+    } else if c == 63u32 { // '?'
+        .Question
+    } else if c == 59u32 { // ';'
+        .Semicolon
+    } else if c == 40u32 { // '('
+        .LParen
+    } else if c == 41u32 { // ')'
+        .RParen
+    } else if c == 43u32 { // '+'
+        if lx.peek_byte(src) is .Some(43u8) {
+            let _ = lx.bump_char(src)
+            .Concat
+        } else {
+            .Add
+        }
+    } else if c == 45u32 { // '-'
+        if lx.peek_byte(src) is .Some(62u8) {
+            let _ = lx.bump_char(src)
+            .Implication
+        } else {
+            .Sub
+        }
+    } else if c == 42u32 { // '*'
+        .Mul
+    } else if c == 47u32 { // '/'
+        .Div
+    } else if c == 60u32 { // '<'
+        if lx.peek_byte(src) is .Some(124u8) { // '<|'
+            let _ = lx.bump_char(src)
+            .PipeLeft
+        } else if hint == .PathSearch {
+            let content_start: u64 = lx.state.pos
+            let _ = lx.consume_path_bytes(src)
+            if lx.state.pos == content_start {
+                .Less
+            } else if lx.peek_byte(src) is .Some(62u8) {
+                let _ = lx.bump_char(src)
+                .PathSearch
+            } else {
+                lx.errors.push(NixError.new(
+                    .InvalidToken,
+                    Span.new(start.pos, lx.state.pos),
+                    start.line,
+                    start.col,
+                    "unterminated search path literal",
+                ))
+                .Error
+            }
+        } else if lx.peek_byte(src) is .Some(61u8) { // '<='
+            let _ = lx.bump_char(src)
+            .LessOrEq
+        } else {
+            .Less
+        }
+    } else if c == 62u32 { // '>'
+        if lx.peek_byte(src) is .Some(61u8) {
+            let _ = lx.bump_char(src)
+            .MoreOrEq
+        } else {
+            .More
+        }
+    } else if c == 38u32 && lx.peek_byte(src) is .Some(38u8) { // '&&'
+        let _ = lx.bump_char(src)
+        .AndAnd
+    } else if c == 124u32 && lx.peek_byte(src) is .Some(62u8) { // '|>'
+        let _ = lx.bump_char(src)
+        .PipeRight
+    } else if c == 124u32 && lx.peek_byte(src) is .Some(124u8) { // '||'
+        let _ = lx.bump_char(src)
+        .OrOr
+    } else if c == 36u32 && lx.peek_byte(src) is .Some(123u8) { // '${'
+        let _ = lx.bump_char(src)
+        if !lx.push_ctx(src, .Interpol { brackets: 0u64 }) {
+            lx.consume_to_eof(src)
+            .Error
+        } else {
+            .InterpolStart
+        }
+    } else if c < 128u32 && is_ident_start_byte(c.to_u8()) {
+        let is_uri: bool = hint == .Uri
+        while lx.state.pos < src.len() {
+            let nb: u8 = src.byte(lx.state.pos)
+            let ok: bool = is_ident_cont_byte(nb) || (is_uri && is_valid_uri_byte(nb))
+            if !ok {
+                break
+            }
+            lx.state.pos += 1u64
+            lx.state.col += 1u64
+        }
+        if is_uri {
+            .Uri
+        } else {
+            Lexer.classify_keyword(src, start.pos, lx.state.pos)
+        }
+    } else if c == 34u32 { // '"'
+        if !lx.push_ctx(src, .StringBody { multiline: false }) {
+            lx.consume_to_eof(src)
+            .Error
+        } else {
+            .StringStart
+        }
+    } else if c == 39u32 && lx.peek_byte(src) is .Some(39u8) { // "''"
+        let _ = lx.bump_char(src)
+        if !lx.push_ctx(src, .StringBody { multiline: true }) {
+            lx.consume_to_eof(src)
+            .Error
+        } else {
+            .StringStart
+        }
+    } else if c >= 48u32 && c <= 57u32 { // '0'..'9'
+        // Nix leading-zero edge case: '0' followed by non-'.' always tokenizes as Integer.
+        if c == 48u32 && !(lx.peek_byte(src) is .Some(46u8)) {
+            let _ = lx.consume_digits(src)
+            .Integer
+        } else {
+            let _ = lx.consume_digits(src)
+            if lx.peek_byte(src) is .Some(46u8) {
+                let _ = lx.bump_char(src)
+                let _ = lx.consume_digits(src)
+                lx.consume_scientific(src, start)
+            } else {
+                .Integer
+            }
+        }
+    } else {
+        lx.errors.push(NixError.new(
+            .InvalidToken,
+            Span.new(start.pos, lx.state.pos),
+            start.line,
+            start.col,
+            "unexpected character in Nix input",
+        ))
+        .Error
+    }
+
+    .Some(Token {
+        kind,
+        span: Span.new(start.pos, lx.state.pos),
+        line: start.line,
+        col: start.col,
+    })
+}
+
+/// Tokenize `src` into a lossless token stream and any lexer diagnostics, enforcing `max_depth`.
+pub fn tokenize_with_depth(src: str, max_depth: u64) -> LexResult {
+    let lx: Lexer = Lexer.new(max_depth)
+    let tokens: Vec<Token> = []
+    while true {
+        match lx.next_token(src) {
+            .Some(tok) => tokens.push(tok),
+            .None => break,
+        }
+    }
+    LexResult { tokens, errors: lx.errors }
+}
+
+/// Tokenize `src` with the default depth limit (`MAX_DEPTH = 128`), returning tokens and lexer errors.
+pub fn tokenize_with_errors(src: str) -> LexResult {
+    tokenize_with_depth(src, MAX_DEPTH)
+}
+
+/// Tokenize `src` losslessly into a `Vec<Token>` (including whitespace, comments, and error tokens).
+pub fn tokenize(src: str) -> Vec<Token> {
+    tokenize_with_depth(src, MAX_DEPTH).tokens
+}
+
+/// Tokenize `src` strictly, failing on the first lexical error.
+pub fn tokenize_strict(src: str) -> Vec<Token> fails { NixError } {
+    let res: LexResult = tokenize_with_depth(src, MAX_DEPTH)
+    if res.errors.len() > 0u64 {
+        fail res.errors[0u64].clone()
+    }
+    for tok in res.tokens {
+        if tok.kind == .Error {
+            fail NixError.new(.InvalidToken, tok.span, tok.line, tok.col, "invalid token")
+        }
+    }
+    res.tokens
+}

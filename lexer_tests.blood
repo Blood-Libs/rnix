@@ -1,0 +1,251 @@
+/// Comprehensive Nix lexer tests porting fixtures from `NixOS/rnix-parser/test_data/tokenizer/`.
+namespace rnix
+
+priv fn non_trivia_kinds(src: str) -> Vec<TokenKind> {
+    let toks: Vec<Token> = tokenize(src)
+    let out: Vec<TokenKind> = []
+    for tok in toks {
+        if !tok.is_trivia() {
+            out.push(tok.kind)
+        }
+    }
+    out
+}
+
+priv fn all_kinds_and_texts(src: str) -> Vec<(TokenKind, str)> {
+    let toks: Vec<Token> = tokenize(src)
+    let out: Vec<(TokenKind, str)> = []
+    for tok in toks {
+        out.push((tok.kind, tok.text(src).to_owned()))
+    }
+    out
+}
+
+priv fn reconstruct_tokens(src: str, toks: [Token]) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    for tok in toks {
+        buf.push_str(tok.text(src))
+    }
+    buf.to_str() ?? ""
+}
+
+test "lexer: comments, whitespace, spans, and line/col tracking" {
+    let src: str = "{ a = /* multiline * comment */ 123;# single line\n} # end"
+    let toks: Vec<Token> = tokenize_strict(src)?
+    assert reconstruct_tokens(src, toks) == src
+
+    // Verify comment tokens and line/col coordinates.
+    let comments: Vec<(str, u64, u64)> = []
+    for tok in toks {
+        if tok.kind == .Comment {
+            comments.push((tok.text(src).to_owned(), tok.line, tok.col))
+        }
+    }
+    assert comments.len() == 3u64
+    assert comments[0u64].0 == "/* multiline * comment */"
+    assert comments[0u64].1 == 1u64
+    assert comments[0u64].2 == 7u64
+    assert comments[1u64].0 == "# single line"
+    assert comments[1u64].1 == 1u64
+    assert comments[2u64].0 == "# end"
+    assert comments[2u64].1 == 2u64
+    assert comments[2u64].2 == 3u64
+
+    // Minimal block comments `/**/` and `/***/`.
+    let c1: Vec<Token> = tokenize_strict("/**/")?
+    assert c1.len() == 1u64 && c1[0u64].kind == .Comment
+    let c2: Vec<Token> = tokenize_strict("/***/")?
+    assert c2.len() == 1u64 && c2[0u64].kind == .Comment
+
+    // Unterminated block comment produces Error token and UnterminatedComment diagnostic.
+    let bad: LexResult = tokenize_with_errors("/* unclosed")
+    assert bad.tokens.len() == 1u64 && bad.tokens[0u64].kind == .Error
+    assert bad.errors.len() == 1u64 && bad.errors[0u64].kind == .UnterminatedComment
+}
+
+test "lexer: numbers, floats, scientific notation, and Nix leading-zero edge cases" {
+    assert non_trivia_kinds("42") == [.Integer]
+    assert non_trivia_kinds("1.234") == [.Float]
+    assert non_trivia_kinds(".5") == [.Float]
+    assert non_trivia_kinds("1.") == [.Float]
+    assert non_trivia_kinds("1.1e4") == [.Float]
+    assert non_trivia_kinds("123.4e-2") == [.Float]
+    assert non_trivia_kinds("123.4e+2") == [.Float]
+    assert non_trivia_kinds("1.1E4") == [.Float]
+
+    // rnix-parser issue #157 leading zero cases:
+    // `01.e2` -> Integer("01"), Dot("."), Ident("e2")
+    let lz1: Vec<(TokenKind, str)> = all_kinds_and_texts("01.e2")
+    assert lz1 == [(.Integer, "01"), (.Dot, "."), (.Ident, "e2")]
+
+    // `01.1e2` -> Integer("01"), Float(".1e2")
+    let lz2: Vec<(TokenKind, str)> = all_kinds_and_texts("01.1e2")
+    assert lz2 == [(.Integer, "01"), (.Float, ".1e2")]
+
+    // `001.22e01.30.4` -> Integer("001"), Float(".22e01"), Float(".30"), Float(".4")
+    let lz3: Vec<(TokenKind, str)> = all_kinds_and_texts("001.22e01.30.4")
+    assert lz3 == [(.Integer, "001"), (.Float, ".22e01"), (.Float, ".30"), (.Float, ".4")]
+
+    // Invalid exponent produces Error.
+    let bad_exp: LexResult = tokenize_with_errors("1.5e+")
+    assert bad_exp.errors.len() == 1u64
+    assert bad_exp.tokens[0u64].kind == .Error
+}
+
+test "lexer: keywords, identifiers, and all Nix operators" {
+    let kw: str = "assert else if in inherit let or rec then with foo_bar-baz'1"
+    assert non_trivia_kinds(kw) == [
+        .Assert, .Else, .If, .In, .Inherit, .Let, .Or, .Rec, .Then, .With, .Ident,
+    ]
+
+    let ops: str = "-> || && == != < <= > >= // + - * / ++ ? ! . @ ... : ; = , |> <|"
+    assert non_trivia_kinds(ops) == [
+        .Implication, .OrOr, .AndAnd, .Equal, .NotEqual,
+        .Less, .LessOrEq, .More, .MoreOrEq, .Update,
+        .Add, .Sub, .Mul, .Div, .Concat,
+        .Question, .Invert, .Dot, .At, .Ellipsis,
+        .Colon, .Semicolon, .Assign, .Comma, .PipeRight, .PipeLeft,
+    ]
+
+    // Operators adjacent to identifiers without spaces.
+    assert non_trivia_kinds("a//b") == [.Ident, .Update, .Ident]
+    assert non_trivia_kinds("x>=y") == [.Ident, .MoreOrEq, .Ident]
+    assert non_trivia_kinds("a/ 3") == [.Ident, .Div, .Integer]
+    assert non_trivia_kinds("5*-(3-2)") == [.Integer, .Mul, .Sub, .LParen, .Integer, .Sub, .Integer, .RParen]
+}
+
+test "lexer: strings, escapes, nested interpolations, and indented strings" {
+    let s1: Vec<(TokenKind, str)> = all_kinds_and_texts(r#""Hello \"World\"""#)
+    assert s1 == [(.StringStart, "\""), (.StringContent, r#"Hello \"World\""#), (.StringEnd, "\"")]
+
+    // Empty strings produce no empty StringContent token.
+    assert non_trivia_kinds(r#""""#) == [.StringStart, .StringEnd]
+    assert non_trivia_kinds("''''") == [.StringStart, .StringEnd]
+
+    // Dollar escapes: `$${test}` and `\$${test}` do not interpolate.
+    let s_dd: Vec<(TokenKind, str)> = all_kinds_and_texts(r#""$${test}""#)
+    assert s_dd == [(.StringStart, "\""), (.StringContent, r#"$${test}"#), (.StringEnd, "\"")]
+
+    let s_bs: Vec<(TokenKind, str)> = all_kinds_and_texts(r#""\${test}""#)
+    assert s_bs == [(.StringStart, "\""), (.StringContent, r#"\${test}"#), (.StringEnd, "\"")]
+
+    // String with interpolation + nested attrset braces inside interpolation.
+    let s_sel: str = r#""Hello, ${ { world = "World"; }.world }!""#
+    let sel_kinds: Vec<TokenKind> = non_trivia_kinds(s_sel)
+    assert sel_kinds == [
+        .StringStart,
+        .StringContent,
+        .InterpolStart,
+        .LBrace, .Ident, .Assign, .StringStart, .StringContent, .StringEnd, .Semicolon, .RBrace,
+        .Dot, .Ident,
+        .InterpolEnd,
+        .StringContent,
+        .StringEnd,
+    ]
+    assert reconstruct_tokens(s_sel, tokenize_strict(s_sel)?) == s_sel
+
+    // Nested string interpolation inside indented string: `''${"${var}"}''`
+    let nested: str = r#"''${"${var}"}''"#
+    let nk: Vec<TokenKind> = non_trivia_kinds(nested)
+    assert nk == [
+        .StringStart, .InterpolStart,
+        .StringStart, .InterpolStart, .Ident, .InterpolEnd, .StringEnd,
+        .InterpolEnd, .StringEnd,
+    ]
+
+    // Indented string dollar escapes: `''$${test}''` and `''''$${test}''`
+    let m1: Vec<(TokenKind, str)> = all_kinds_and_texts(r#"''$${test}''"#)
+    assert m1 == [(.StringStart, "''"), (.StringContent, r#"$${test}"#), (.StringEnd, "''")]
+
+    let m2: Vec<(TokenKind, str)> = all_kinds_and_texts(r#"''''$${test}''"#)
+    assert m2 == [
+        (.StringStart, "''"),
+        (.StringContent, r#"''$"#),
+        (.InterpolStart, r#"${"#),
+        (.Ident, "test"),
+        (.InterpolEnd, "}"),
+        (.StringEnd, "''"),
+    ]
+
+    // rnix-parser issue #175: `''\'''${` inside indented string
+    let m3: str = "''\n''\\'''$${\n''"
+    let m3_toks: Vec<(TokenKind, str)> = all_kinds_and_texts(m3)
+    assert m3_toks == [(.StringStart, "''"), (.StringContent, "\n''\\'''$${\n"), (.StringEnd, "''")]
+
+    // String is not misclassified as path: `"./${foo}"`
+    let s_path: Vec<TokenKind> = non_trivia_kinds(r#""./${foo}""#)
+    assert s_path == [.StringStart, .StringContent, .InterpolStart, .Ident, .InterpolEnd, .StringEnd]
+
+    // Unterminated string reports error cleanly.
+    let u1: LexResult = tokenize_with_errors("\"hello")
+    assert u1.errors.len() == 1u64 && u1.errors[0u64].kind == .UnterminatedString
+    let u2: LexResult = tokenize_with_errors("''hello")
+    assert u2.errors.len() == 1u64 && u2.errors[0u64].kind == .UnterminatedString
+}
+
+test "lexer: paths (abs, rel, home, search, interpolated), URIs, and path errors" {
+    assert all_kinds_and_texts("/hello/world") == [(.PathAbs, "/hello/world")]
+    assert all_kinds_and_texts("/nix/store/abc-pkg-1.0/bin/app") == [(.PathAbs, "/nix/store/abc-pkg-1.0/bin/app")]
+    assert all_kinds_and_texts("~/hello/world") == [(.PathHome, "~/hello/world")]
+    assert all_kinds_and_texts("~/.config/nixpkgs/config.nix") == [(.PathHome, "~/.config/nixpkgs/config.nix")]
+    assert all_kinds_and_texts("./hello/world") == [(.PathRel, "./hello/world")]
+    assert all_kinds_and_texts("hello/world") == [(.PathRel, "hello/world")]
+    assert all_kinds_and_texts("hello_/world") == [(.PathRel, "hello_/world")]
+    assert all_kinds_and_texts("./a/b/../c/./d/e") == [(.PathRel, "./a/b/../c/./d/e")]
+    assert all_kinds_and_texts("./foo+bar/baz") == [(.PathRel, "./foo+bar/baz")]
+    assert all_kinds_and_texts("a+3/5+b") == [(.PathRel, "a+3/5+b")]
+    assert all_kinds_and_texts("<nixpkgs>") == [(.PathSearch, "<nixpkgs>")]
+    assert all_kinds_and_texts("<nixos-config>") == [(.PathSearch, "<nixos-config>")]
+    assert all_kinds_and_texts("<nixpkgs/pkgs/tools/cargo>") == [(.PathSearch, "<nixpkgs/pkgs/tools/cargo>")]
+
+    // Interpolated paths
+    assert all_kinds_and_texts(r#"./${foo}"#) == [
+        (.PathRel, "./"), (.InterpolStart, r#"${"#), (.Ident, "foo"), (.InterpolEnd, "}"),
+    ]
+    assert all_kinds_and_texts(r#"/${foo}-a"#) == [
+        (.PathAbs, "/"), (.InterpolStart, r#"${"#), (.Ident, "foo"), (.InterpolEnd, "}"), (.PathAbs, "-a"),
+    ]
+    assert all_kinds_and_texts(r#"./${foo}a${bar}.jpg"#) == [
+        (.PathRel, "./"),
+        (.InterpolStart, r#"${"#), (.Ident, "foo"), (.InterpolEnd, "}"),
+        (.PathRel, "a"),
+        (.InterpolStart, r#"${"#), (.Ident, "bar"), (.InterpolEnd, "}"),
+        (.PathRel, ".jpg"),
+    ]
+    assert non_trivia_kinds(r#"./${foo} bar"#) == [.PathRel, .InterpolStart, .Ident, .InterpolEnd, .Ident]
+
+    // URIs vs lambda with underscore
+    assert all_kinds_and_texts("https://google.com/?q=Hello+World") == [(.Uri, "https://google.com/?q=Hello+World")]
+    assert all_kinds_and_texts("git+ssh://git@github.com/NixOS/nix.git") == [(.Uri, "git+ssh://git@github.com/NixOS/nix.git")]
+    assert all_kinds_and_texts("https://goo_gle.com/?q=Hello+World") == [(.Uri, "https://goo_gle.com/?q=Hello+World")]
+    assert all_kinds_and_texts("_:null") == [(.Ident, "_"), (.Colon, ":"), (.Ident, "null")]
+
+    // Path errors matching rnix-parser/test_data/tokenizer/error/
+    assert tokenize_with_errors("/a/").tokens[0u64].kind == .Error
+    assert tokenize_with_errors("~/").tokens[0u64].kind == .Error
+    assert tokenize_with_errors("~").tokens[0u64].kind == .Error
+    assert tokenize_with_errors("/foo//bar/baz").tokens[0u64].kind == .Error
+    assert tokenize_with_errors("~//foo").tokens[0u64].kind == .Error
+    let trailing_interp: Vec<Token> = tokenize(r#"./${foo}/"#)
+    assert trailing_interp[trailing_interp.len() - 1u64].kind == .Error
+}
+
+test "lexer: pathological nested interpolation triggers RecursionLimitExceeded without trapping" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 160u64 {
+        buf.push_str("\"$${")
+        i += 1u64
+    }
+    buf.push_byte('1')
+    let j: u64 = 0u64
+    while j < 160u64 {
+        buf.push_str("}\"")
+        j += 1u64
+    }
+    let deep: str = buf.to_str() ?? ""
+    let res: LexResult = tokenize_with_errors(deep)
+    assert res.errors.len() >= 1u64
+    assert res.errors[0u64].kind == .RecursionLimitExceeded
+    assert reconstruct_tokens(deep, res.tokens) == deep
+}

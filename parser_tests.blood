@@ -1,0 +1,415 @@
+/// Comprehensive Nix parser & arena AST tests porting fixtures from `NixOS/rnix-parser/test_data/parser/`.
+namespace rnix
+
+priv fn unwrap_node(tree: NixTree, id: ExprId) -> ExprNode fails { NotFound } {
+    tree.nodes.get(id.idx)?
+}
+
+test "parser: arithmetic, boolean, comparison, update, concat, and pipe precedence & associativity" {
+    // 1 + 2 * 3 + 4 / (5 - 6) => ((1 + (2 * 3)) + (4 / (5 - 6)))
+    let t1: NixTree = parse_strict("1 + 2 * 3 + 4 / (5 - 6)")?
+    assert t1.reconstruct() == "1 + 2 * 3 + 4 / (5 - 6)"
+    let r1: ExprNode = unwrap_node(t1, t1.root)?
+    assert r1.kind is .BinOp { op: .Add, .. }
+    if r1.kind is .BinOp { lhs, rhs, .. } {
+        let ln: ExprNode = unwrap_node(t1, lhs)?
+        let rn: ExprNode = unwrap_node(t1, rhs)?
+        assert ln.kind is .BinOp { op: .Add, .. }
+        assert rn.kind is .BinOp { op: .Div, .. }
+        if ln.kind is .BinOp { rhs: mul_id, .. } {
+            assert unwrap_node(t1, mul_id)?.kind is .BinOp { op: .Mul, .. }
+        }
+    }
+
+    // 5 * -(3 - 2) => Mul(5, Negate(Paren(Sub(3, 2))))
+    let t2: NixTree = parse_strict("5*-(3-2)")?
+    let r2: ExprNode = unwrap_node(t2, t2.root)?
+    if r2.kind is .BinOp { op, rhs, .. } {
+        assert op == .Mul
+        let neg: ExprNode = unwrap_node(t2, rhs)?
+        assert neg.kind is .UnaryOp { op: .Negate, .. }
+    } else {
+        assert false
+    }
+
+    // false -> !false && false == true || true => Implication(false, Or(And(Invert(false), Equal(false, true)), true))
+    let t3: NixTree = parse_strict("false ->!false&&false==true||true")?
+    let r3: ExprNode = unwrap_node(t3, t3.root)?
+    assert r3.kind is .BinOp { op: .Implication, .. }
+    if r3.kind is .BinOp { rhs: or_id, .. } {
+        let or_n: ExprNode = unwrap_node(t3, or_id)?
+        assert or_n.kind is .BinOp { op: .Or, .. }
+        if or_n.kind is .BinOp { lhs: and_id, .. } {
+            let and_n: ExprNode = unwrap_node(t3, and_id)?
+            assert and_n.kind is .BinOp { op: .And, .. }
+            if and_n.kind is .BinOp { lhs: inv_id, rhs: eq_id, .. } {
+                assert unwrap_node(t3, inv_id)?.kind is .UnaryOp { op: .Invert, .. }
+                assert unwrap_node(t3, eq_id)?.kind is .BinOp { op: .Equal, .. }
+            }
+        }
+    }
+
+    // Right-associative chains: `a -> b -> c`, `a ++ b ++ c`, `a // b // c`
+    let t_imp: NixTree = parse_strict("a -> b -> c")?
+    if unwrap_node(t_imp, t_imp.root)?.kind is .BinOp { op, lhs, rhs } {
+        assert op == .Implication
+        assert unwrap_node(t_imp, lhs)?.kind is .Ident { name: "a" }
+        assert unwrap_node(t_imp, rhs)?.kind is .BinOp { op: .Implication, .. }
+    } else {
+        assert false
+    }
+
+    let t_cat: NixTree = parse_strict("[1] ++ [two] ++ [3]")?
+    if unwrap_node(t_cat, t_cat.root)?.kind is .BinOp { op, rhs, .. } {
+        assert op == .Concat
+        assert unwrap_node(t_cat, rhs)?.kind is .BinOp { op: .Concat, .. }
+    } else {
+        assert false
+    }
+
+    let t_upd: NixTree = parse_strict("{a=1;} // {b=2;} // {c=3;}")?
+    if unwrap_node(t_upd, t_upd.root)?.kind is .BinOp { op, rhs, .. } {
+        assert op == .Update
+        assert unwrap_node(t_upd, rhs)?.kind is .BinOp { op: .Update, .. }
+    } else {
+        assert false
+    }
+
+    // Non-associative operators (`==`, `<`) must reject chaining without parentheses.
+    let bad_eq: ParseResult = parse("a == b == c")
+    assert !bad_eq.is_ok()
+    assert bad_eq.errors[0u64].kind == .UnexpectedExtra
+
+    let bad_lt: ParseResult = parse("1 < 2 < 3")
+    assert !bad_lt.is_ok()
+    assert bad_lt.errors[0u64].kind == .UnexpectedExtra
+
+    // Pipe operators (`|>` left-assoc, `<|` right-assoc, `<|` looser than `|>`).
+    let t_pipe: NixTree = parse_strict("builtins.toString <| 1 + 1 |> foo")?
+    if unwrap_node(t_pipe, t_pipe.root)?.kind is .BinOp { op, rhs, .. } {
+        assert op == .PipeLeft
+        let pr: ExprNode = unwrap_node(t_pipe, rhs)?
+        assert pr.kind is .BinOp { op: .PipeRight, .. }
+    } else {
+        assert false
+    }
+
+    // HasAttr precedence and chaining: `a ? "b" && true`, `{} ? a ? ${"a"}`
+    let t_has: NixTree = parse_strict(r#"a?"b"&&true"#)?
+    if unwrap_node(t_has, t_has.root)?.kind is .BinOp { op, lhs, .. } {
+        assert op == .And
+        assert unwrap_node(t_has, lhs)?.kind is .HasAttr { .. }
+    } else {
+        assert false
+    }
+    let t_has2: NixTree = parse_strict(r#"{} ? a ? ${"a"}"#)?
+    if unwrap_node(t_has2, t_has2.root)?.kind is .HasAttr { target, .. } {
+        assert unwrap_node(t_has2, target)?.kind is .HasAttr { .. }
+    } else {
+        assert false
+    }
+}
+
+test "parser: lambdas, patterns, @ bindings, defaults, ellipsis, and error checks" {
+    // Simple nested lambda: `a: b: a + b`
+    let t1: NixTree = parse_strict("a: b: a + b")?
+    if unwrap_node(t1, t1.root)?.kind is .Lambda { param, body } {
+        assert param is .Ident { name: "a", .. }
+        assert unwrap_node(t1, body)?.kind is .Lambda { .. }
+    } else {
+        assert false
+    }
+
+    // Pattern with defaults, ellipsis, and right `@` bind.
+    let t2: NixTree = parse_strict(r#"{ a, b ? "default", ... } @ args: a"#)?
+    if unwrap_node(t2, t2.root)?.kind is .Lambda { param, .. } {
+        if param is .Pattern { pat } {
+            assert pat.entries.len() == 2u64
+            assert pat.entries[0u64].name == "a" && pat.entries[0u64].default.is_none()
+            assert pat.entries[1u64].name == "b" && pat.entries[1u64].default.is_some()
+            assert pat.has_ellipsis
+            assert pat.bind_name == .Some("args")
+            assert !pat.bind_before
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Pattern with left `@` bind: `outer @ { a }: outer`
+    let t3: NixTree = parse_strict("outer @ { a }: outer")?
+    if unwrap_node(t3, t3.root)?.kind is .Lambda { param, .. } {
+        if param is .Pattern { pat } {
+            assert pat.bind_name == .Some("outer")
+            assert pat.bind_before
+            assert pat.entries.len() == 1u64
+            assert !pat.has_ellipsis
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Trailing comma, empty pattern, default attrset, ellipsis-only.
+    let _ = parse_strict("{ a, }: a")?
+    let _ = parse_strict("{} @ outer: 1")?
+    let _ = parse_strict("{a?{}}:a")?
+    let _ = parse_strict("{ ... }: 1")?
+    let _ = parse_strict("_:null")?
+    let _ = parse_strict("m:[ m ]")?
+
+    // Double bind error: `f@{}@f: ""`
+    let dbl: ParseResult = parse("f@{}@f:\n\"\"")
+    assert !dbl.is_ok()
+    assert dbl.errors[0u64].kind == .UnexpectedDoubleBind
+
+    // Duplicate argument error: `{ a, a }: a` and `a @ { a }: a`
+    let dup1: ParseResult = parse("{ a, a }: a")
+    assert !dup1.is_ok()
+    assert dup1.errors[0u64].kind == .DuplicatedArgs
+
+    let dup2: ParseResult = parse("a @ { a }: a")
+    assert !dup2.is_ok()
+    assert dup2.errors[0u64].kind == .DuplicatedArgs
+}
+
+test "parser: attrsets, rec, let-in, legacy let, inherit, dynamic keys, with, assert, if-else" {
+    let src: str = r#"let
+  y = 2;
+  set = { z = 3; a = 4; b = 5; };
+  a.b."c".${d} = 6;
+in rec {
+  x = 1;
+  inherit y;
+  inherit (set) z a;
+  inherit ${"f"};
+  inherit "foo";
+  inherit (set) "bar";
+  inherit;
+}"#
+    let t: NixTree = parse_strict(src)?
+    assert t.reconstruct() == src
+    if unwrap_node(t, t.root)?.kind is .LetIn { entries, body } {
+        assert entries.len() == 3u64
+        if unwrap_node(t, body)?.kind is .AttrSet { is_rec, entries: set_entries } {
+            assert is_rec
+            assert set_entries.len() == 7u64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Legacy let: `let { a = 42; body = a; }`
+    let leg: NixTree = parse_strict("let{a=42;body=a;}")?
+    if unwrap_node(leg, leg.root)?.kind is .LegacyLet { entries } {
+        assert entries.len() == 2u64
+    } else {
+        assert false
+    }
+
+    // With, Assert, IfElse
+    let w: NixTree = parse_strict("with import ./simple-set.nix; assert a == b; if false then 1 else if true then two else 3")?
+    if unwrap_node(w, w.root)?.kind is .With { body: b1, .. } {
+        if unwrap_node(w, b1)?.kind is .Assert { body: b2, .. } {
+            if unwrap_node(w, b2)?.kind is .IfElse { else_branch, .. } {
+                assert unwrap_node(w, else_branch)?.kind is .IfElse { .. }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parser: lists, function application, select default, or-as-ident quirk, __curPos, and paths" {
+    // Lists use `expr_select` (parse_simple), so `[ f x ]` has 2 items, `[ (f x) a.b ]` has 2 items,
+    // `[ a.b or c ]` has 1 item, and `[ a -b ]` reports a syntax error on `-`.
+    let l1: NixTree = parse_strict("[ f x ]")?
+    if unwrap_node(l1, l1.root)?.kind is .List { items } {
+        assert items.len() == 2u64
+    } else {
+        assert false
+    }
+
+    let l2: NixTree = parse_strict("[ (f x) a.b ]")?
+    if unwrap_node(l2, l2.root)?.kind is .List { items } {
+        assert items.len() == 2u64
+        assert unwrap_node(l2, items[0u64])?.kind is .Paren { .. }
+        assert unwrap_node(l2, items[1u64])?.kind is .Select { .. }
+    } else {
+        assert false
+    }
+
+    let l3: NixTree = parse_strict("[ a.b or c ]")?
+    if unwrap_node(l3, l3.root)?.kind is .List { items } {
+        assert items.len() == 1u64
+        assert unwrap_node(l3, items[0u64])?.kind is .Select { default_expr: .Some(_), .. }
+    } else {
+        assert false
+    }
+
+    let l_bad: ParseResult = parse("[ a -b ]")
+    assert !l_bad.is_ok()
+
+    // rnix-parser `number_list.nix`: `[001.22e01e.30.4]` -> 5 elements!
+    let l4: NixTree = parse_strict("[001.22e01e.30.4]")?
+    if unwrap_node(l4, l4.root)?.kind is .List { items } {
+        assert items.len() == 5u64
+    } else {
+        assert false
+    }
+
+    // Select default precedence: `a.b.c or 1 + 1` => `(a.b.c or 1) + 1`
+    let sd: NixTree = parse_strict("a.b.c or 1 + 1")?
+    if unwrap_node(sd, sd.root)?.kind is .BinOp { op, lhs, .. } {
+        assert op == .Add
+        assert unwrap_node(sd, lhs)?.kind is .Select { default_expr: .Some(_), .. }
+    } else {
+        assert false
+    }
+
+    // `or` inside attrpath: `{ a.or.b.or = 234; }`
+    let _ = parse_strict("{ a.b.c = 324; a.or.b.or = 234; }")?
+
+    // Nix `or`-as-ident quirk (`or-as-ident.nix`): `foo foldl or false` => `((foo (foldl or)) false)`
+    let or_t: NixTree = parse_strict("foo foldl or false")?
+    if unwrap_node(or_t, or_t.root)?.kind is .Apply { func: f1, arg: a_false } {
+        assert unwrap_node(or_t, a_false)?.kind is .Ident { name: "false" }
+        if unwrap_node(or_t, f1)?.kind is .Apply { func: a_foo, arg: foldl_or } {
+            assert unwrap_node(or_t, a_foo)?.kind is .Ident { name: "foo" }
+            if unwrap_node(or_t, foldl_or)?.kind is .Apply { func: f_foldl, arg: a_or } {
+                assert unwrap_node(or_t, f_foldl)?.kind is .Ident { name: "foldl" }
+                assert unwrap_node(or_t, a_or)?.kind is .Ident { name: "or" }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // `__curPos` expression vs lambda/attr positions
+    let cp: NixTree = parse_strict("__curPos")?
+    assert unwrap_node(cp, cp.root)?.kind is .CurPos
+    let cp_lam: NixTree = parse_strict("__curPos: __curPos")?
+    assert unwrap_node(cp_lam, cp_lam.root)?.kind is .Lambda { .. }
+    let _ = parse_strict(r#""${__curPos.file}:${toString __curPos.line}""#)?
+    let _ = parse_strict("{ __curPos = 1; }.__curPos")?
+    let _ = parse_strict("__curPos @ { }: __curPos")?
+    let _ = parse_strict("{ __curPos ? 1 }: __curPos")?
+
+    // Paths with interpolation (`path_interp.nix`, `path_abs_interp_start.nix`, `path_interp_no_prefix.nix`)
+    let pi: NixTree = parse_strict(r#"let a = f: ./foo${bar}/baz; b = a ./bar ./baz${x} ./qux${x}.${y}.z/w; in b"#)?
+    assert pi.reconstruct().len() > 0u64
+    let pa: NixTree = parse_strict(r#"/${foo}"#)?
+    if unwrap_node(pa, pa.root)?.kind is .Path { kind, parts } {
+        assert kind == .Abs && parts.len() == 2u64
+    } else {
+        assert false
+    }
+    let pr: NixTree = parse_strict(r#"a/${b}"#)?
+    if unwrap_node(pr, pr.root)?.kind is .Path { kind, parts } {
+        assert kind == .Rel && parts.len() == 2u64
+    } else {
+        assert false
+    }
+}
+
+test "parser: resilient error recovery, parse_strict, and recursion depth limit" {
+    // rnix-parser `error.nix` fixture: recovers partial attrset + collects multiple errors, stays lossless!
+    let err_src: str = "{\n  hello \"Hello Ùnicödə\" = 1;\n  test = {\n    valid = \"entry\";\n    invalid \"entry\";\n    another = \"valid entry\";\n  };\n  test2 = {\n    hello = \"hi\";\n    aaaa\n  };\n}"
+    let r: ParseResult = parse(err_src)
+    assert !r.is_ok()
+    assert r.errors.len() >= 2u64
+    assert r.tree.reconstruct() == err_src
+
+    // `parse_strict` fails on error inputs.
+    let strict_res: Result<NixTree, NixError> = try parse_strict(err_src)
+    assert strict_res.is_err()
+
+    // Upstream error fixtures all recover cleanly without trapping.
+    let bad_cases: Vec<str> = [
+        "{ $$a = \"\"; }",
+        "{}\n,",
+        "{ inherit a (b) c; }",
+        "let\n  inherit\n",
+        "].",
+        r#"{}.${}"#,
+        "{\n  traceIf =\n    # pred\n    pred:\n",
+        "{} =",
+        "{\n  a = /foo/bar/;\n  b = /foo//bar;\n  c = ~/;\n}",
+    ]
+    for bc in bad_cases {
+        let pr: ParseResult = parse(bc)
+        assert !pr.is_ok()
+        assert pr.tree.reconstruct() == bc
+    }
+
+    // Pathological nesting (`MAX_DEPTH = 128`): parens, lists, and lambdas all fail gracefully.
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let lbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 150u64 {
+        pbuf.push_byte('(')
+        lbuf.push_byte('[')
+        k += 1u64
+    }
+    pbuf.push_byte('1')
+    lbuf.push_byte('1')
+    let m: u64 = 0u64
+    while m < 150u64 {
+        pbuf.push_byte(')')
+        lbuf.push_byte(']')
+        m += 1u64
+    }
+    let deep_p: ParseResult = parse(pbuf.to_str() ?? "")
+    assert !deep_p.is_ok()
+    assert deep_p.errors[0u64].kind == .RecursionLimitExceeded
+
+    let deep_l: ParseResult = parse(lbuf.to_str() ?? "")
+    assert !deep_l.is_ok()
+    assert deep_l.errors[0u64].kind == .RecursionLimitExceeded
+}
+
+test "parser: numeric literal decoding (i64, overflow, Nix floats) and real nixpkgs/trivia fixtures" {
+    // Integer parsing and safe overflow handling
+    assert parse_nix_int("42") == .Some(42i64)
+    assert parse_nix_int("001") == .Some(1i64)
+    assert parse_nix_int("999999999999999999999999999999").is_none()
+
+    // Float parsing including Nix `.5` and `1.` and scientific notation
+    let f1: Option<f64> = parse_nix_float(".5")
+    let f2: Option<f64> = parse_nix_float("1.")
+    let f3: Option<f64> = parse_nix_float("1.1e4")
+    let f4: Option<f64> = parse_nix_float("123.4e-2")
+    assert f1 == .Some(0.5)
+    assert f2 == .Some(1.0)
+    assert f3 == .Some(11000.0)
+    assert f4.is_some()
+
+    // `docs.nix` (comments between curried args + prime identifier `foldl'`)
+    let docs_src: str = "# Usage: add x y\nrec {\n  add =\n    # First integer\n    x:\n    # Second integer\n    y:\n    x + y;\n  sum = nums: builtins.foldl' add 0 nums;\n}\n"
+    let docs_t: NixTree = parse_strict(docs_src)?
+    assert docs_t.reconstruct() == docs_src
+    assert docs_t.comments().len() == 3u64
+
+    // `trivia.nix` (inline block comments + irregular whitespace + trailing comments)
+    let trivia_src: str = "{\n  add = /* the first value */ x: /* the second value */ y: x + y;\n  string = /* meaning of life */ \"42\";\n    hi = 3.0000000;\n # Store my password in plain text\n      password  =      \"hunter2\";\n}\n   # trailing\n       # comments"
+    let trivia_t: NixTree = parse_strict(trivia_src)?
+    assert trivia_t.reconstruct() == trivia_src
+    assert trivia_t.comments().len() == 6u64
+
+    // `path_complex_mix.nix`
+    let paths_src: str = "{\n  abs = /nix/store/hash-name-1.0.0;\n  rel = ./foo/bar/../baz;\n  home = ~/.config/nixpkgs/overlays;\n  search = <nixpkgs/lib/systems>;\n  withNumbers = /usr/lib64;\n  withDots = ./foo.bar.baz;\n  withPlus = ./foo+bar;\n  withDash = /nix-store/package;\n  combined = /foo + ./bar;\n  inList = [ /a ./b ~/c <d> ];\n}"
+    let paths_t: NixTree = parse_strict(paths_src)?
+    assert paths_t.reconstruct() == paths_src
+}

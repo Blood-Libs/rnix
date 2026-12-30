@@ -1,0 +1,259 @@
+/// Property and fuzz tests using `(seed: u64, mut t: std.Tape)`:
+/// - Random well-formed Nix expression round-trip (`parse -> format -> parse` AST-equivalence & idempotence)
+/// - Arbitrary `[u8]` byte fuzzing without traps across lexer, parser, formatter, JSON export, and linter
+/// - Adversarial Nix token-soup fuzzing for crash/hang/recursion-limit safety
+namespace rnix
+
+priv fn pick_ident(mut t: std.Tape) -> str {
+    let names: [str; 8] = ["a", "b", "x", "y", "foo", "bar-1", "pkg's", "_tmp"]
+    names[t.pick(8u64)].clone()
+}
+
+priv fn gen_nix_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0u64 {
+        let leaf: u64 = t.pick(8u64)
+        return match leaf {
+            0u64 => "${t.pick(1000u64)}",
+            1u64 => "${t.pick(99u64)}.${t.pick(99u64)}",
+            2u64 => pick_ident(mut t),
+            3u64 => "\"str_${t.pick(50u64)}\"",
+            4u64 => "''\n  line_${t.pick(50u64)}\n  next\n''",
+            5u64 => "./dir/file_${t.pick(20u64)}.nix",
+            6u64 => "<nixpkgs>",
+            _ => "https://example.org/p/${t.pick(20u64)}",
+        }
+    }
+
+    let kind: u64 = t.pick(13u64)
+    match kind {
+        0u64 => {
+            let ops: [str; 12] = ["+", "-", "*", "/", "++", "//", "&&", "||", "->", "==", "<=", "|>"]
+            let op: str = ops[t.pick(12u64)]
+            let a: str = gen_nix_expr(mut t, depth - 1u64)
+            let b: str = gen_nix_expr(mut t, depth - 1u64)
+            "((${a}) ${op} (${b}))"
+        },
+        1u64 => {
+            let a: str = gen_nix_expr(mut t, depth - 1u64)
+            if t.pick(2u64) == 0u64 { "!(${a})" } else { "-(${a})" }
+        },
+        2u64 => {
+            let f: str = gen_nix_expr(mut t, depth - 1u64)
+            let arg: str = gen_nix_expr(mut t, depth - 1u64)
+            "((${f}) (${arg}))"
+        },
+        3u64 => {
+            let target: str = gen_nix_expr(mut t, depth - 1u64)
+            let k1: str = pick_ident(mut t)
+            let k2: str = pick_ident(mut t)
+            if t.pick(2u64) == 0u64 {
+                "(${target}).${k1}.${k2}"
+            } else {
+                let def: str = gen_nix_expr(mut t, depth - 1u64)
+                "(${target}).${k1} or (${def})"
+            }
+        },
+        4u64 => {
+            let target: str = gen_nix_expr(mut t, depth - 1u64)
+            let k: str = pick_ident(mut t)
+            "((${target}) ? ${k})"
+        },
+        5u64 => {
+            let n: u64 = t.pick(4u64)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            buf.push_str("[ ")
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { buf.push_byte(' ') }
+                buf.push_byte('(')
+                buf.push_str(gen_nix_expr(mut t, depth - 1u64))
+                buf.push_byte(')')
+                i += 1u64
+            }
+            buf.push_str(" ]")
+            buf.to_str() ?? "[ ]"
+        },
+        6u64 => {
+            let is_rec: bool = t.pick(2u64) == 0u64
+            let k1: str = pick_ident(mut t)
+            let v1: str = gen_nix_expr(mut t, depth - 1u64)
+            let k2: str = pick_ident(mut t)
+            let pref: str = if is_rec { "rec " } else { "" }
+            "${pref}{ ${k1} = ${v1}; inherit ${k2}; }"
+        },
+        7u64 => {
+            let k: str = pick_ident(mut t)
+            let v: str = gen_nix_expr(mut t, depth - 1u64)
+            let body: str = gen_nix_expr(mut t, depth - 1u64)
+            "(let ${k} = ${v}; in ${body})"
+        },
+        8u64 => {
+            let c: str = gen_nix_expr(mut t, depth - 1u64)
+            let tb: str = gen_nix_expr(mut t, depth - 1u64)
+            let eb: str = gen_nix_expr(mut t, depth - 1u64)
+            "(if ${c} then ${tb} else ${eb})"
+        },
+        9u64 => {
+            let p: str = pick_ident(mut t)
+            let body: str = gen_nix_expr(mut t, depth - 1u64)
+            if t.pick(2u64) == 0u64 {
+                "(${p}: ${body})"
+            } else {
+                let d: str = gen_nix_expr(mut t, depth - 1u64)
+                "({ a, b ? ${d}, ... } @ args: ${body})"
+            }
+        },
+        10u64 => {
+            let env: str = gen_nix_expr(mut t, depth - 1u64)
+            let body: str = gen_nix_expr(mut t, depth - 1u64)
+            if t.pick(2u64) == 0u64 {
+                "(with ${env}; ${body})"
+            } else {
+                "(assert ${env}; ${body})"
+            }
+        },
+        11u64 => {
+            let inner: str = gen_nix_expr(mut t, depth - 1u64)
+            "\"pre $${${inner}} post\""
+        },
+        _ => {
+            let inner: str = gen_nix_expr(mut t, depth - 1u64)
+            "./p/$${${inner}}/end"
+        },
+    }
+}
+
+priv fn draw_arbitrary_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_nix_token_soup(mut t: std.Tape, max_parts: u64) -> str {
+    let frags: [str; 32] = [
+        "let ", "in ", "rec ", "with ", "assert ", "if ", "then ", "else ",
+        "inherit ", "or ", "{", "}", "[", "]", "(", ")",
+        "$${", "''", "\"", "/*", "*/", "#", "->", "//",
+        "++", "?", "@", "...", ".", ":", ";", " ",
+    ]
+    let n: u64 = t.pick(max_parts + 1u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let mode: u64 = t.pick(5u64)
+        if mode == 0u64 {
+            buf.push_str(pick_ident(mut t))
+        } else if mode == 1u64 {
+            buf.push_str("./a/b")
+        } else {
+            buf.push_str(frags[t.pick(32u64)])
+        }
+        i += 1u64
+    }
+    buf.to_str() ?? ""
+}
+
+test "property: parse -> format -> parse AST equivalence, idempotence, lossless reconstruct, and valid JSON" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let depth: u64 = 1u64 + t.pick(3u64)
+    let src: str = gen_nix_expr(mut t, depth)
+
+    // 1. Strict parse succeeds and token stream reconstructs source losslessly.
+    let tree1: NixTree = parse_strict(src)?
+    assert tree1.reconstruct() == src
+
+    // 2. Canonical format parses back with zero errors and produces an equivalent AST.
+    let fmt1: str = format_nix(tree1)
+    let tree2: NixTree = parse_strict(fmt1)?
+    assert ast_equiv(tree1, tree2)
+
+    // 3. Formatting is idempotent (`format(parse(format(t))) == format(t)`).
+    let fmt2: str = format_nix(tree2)
+    assert fmt1 == fmt2
+
+    // 4. JSON export is valid RFC 8259 JSON.
+    let json_s: str = to_json(tree1)
+    let cur: std.json.Cursor = std.json.Cursor.new(json_s)
+    assert cur.field("kind")?.as_str()? == "Root"
+
+    // 5. Static linter runs without trapping.
+    let _ = lint(tree1)
+}
+
+priv fn gen_unparen_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0u64 {
+        let leaf: u64 = t.pick(6u64)
+        return match leaf {
+            0u64 => "${t.pick(500u64)}",
+            1u64 => pick_ident(mut t),
+            2u64 => "\"s_${t.pick(20u64)}\"",
+            3u64 => "./p/q",
+            4u64 => "{ a = 1; }",
+            _ => "[ 1 2 ]",
+        }
+    }
+    let kind: u64 = t.pick(6u64)
+    match kind {
+        0u64 => {
+            let ops: [str; 9] = ["+", "-", "*", "/", "++", "//", "&&", "||", "->"]
+            let op: str = ops[t.pick(9u64)]
+            let a: str = gen_unparen_expr(mut t, depth - 1u64)
+            let b: str = gen_unparen_expr(mut t, depth - 1u64)
+            "${a} ${op} ${b}"
+        },
+        1u64 => "!${gen_unparen_expr(mut t, depth - 1u64)}",
+        2u64 => "-${gen_unparen_expr(mut t, 0u64)}",
+        3u64 => "${pick_ident(mut t)} ${gen_unparen_expr(mut t, 0u64)}",
+        4u64 => "${pick_ident(mut t)}.${pick_ident(mut t)} or ${gen_unparen_expr(mut t, 0u64)}",
+        _ => "${pick_ident(mut t)} ? ${pick_ident(mut t)}",
+    }
+}
+
+test "property: unparenthesized operator precedence round-trip parse -> format -> parse" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let inner: str = gen_unparen_expr(mut t, 1u64 + t.pick(2u64))
+    let src: str = match t.pick(3u64) {
+        0u64 => inner,
+        1u64 => "if ${inner} then ${gen_unparen_expr(mut t, 1u64)} else ${gen_unparen_expr(mut t, 1u64)}",
+        _ => "let ${pick_ident(mut t)} = ${inner}; in ${gen_unparen_expr(mut t, 1u64)}",
+    }
+    let t1: NixTree = parse_strict(src)?
+    assert t1.reconstruct() == src
+    let fmt1: str = format_nix(t1)
+    let t2: NixTree = parse_strict(fmt1)?
+    assert ast_equiv(t1, t2)
+    assert format_nix(t2) == fmt1
+}
+
+test "fuzz: arbitrary [u8] bytes never trap in parse_bytes, format_nix, to_json, or lint" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = draw_arbitrary_bytes(mut t, 96u64)
+    let res: ParseResult = parse_bytes(raw)
+
+    // Token stream must always reconstruct the decoded source string losslessly.
+    assert res.tree.reconstruct() == res.tree.src
+
+    // Formatter, JSON exporter, and static linter must never trap on arbitrary/malformed inputs.
+    let _ = format_nix(res.tree)
+    let j: str = parse_result_to_json(res)
+    let cur: std.json.Cursor = std.json.Cursor.new(j)
+    let _ = cur.field("ok")?.as_bool()?
+    let _ = lint(res.tree)
+}
+
+test "fuzz: adversarial Nix token soup never traps or hangs across full pipeline" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let soup: str = draw_nix_token_soup(mut t, 48u64)
+    let res: ParseResult = parse(soup)
+    assert res.tree.reconstruct() == soup
+    let _ = format_nix(res.tree)
+    let j: str = parse_result_to_json(res)
+    let cur: std.json.Cursor = std.json.Cursor.new(j)
+    let _ = cur.field("ok")?.as_bool()?
+    let _ = lint(res.tree)
+}

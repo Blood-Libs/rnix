@@ -1,0 +1,113 @@
+/// Source byte spans, 1-based line/column mapping, and Nix lexer/parser error types.
+namespace rnix
+
+/// Half-open UTF-8 byte range `[start, end)` within a Nix source string.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a new `Span` from half-open byte offsets `[start, end)`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Byte length of this span (`0` if `end <= start`).
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span covers zero bytes.
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Return the minimal span covering both `a` and `b`.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let lo: u64 = if a.start < b.start { a.start } else { b.start }
+    let hi: u64 = if a.end > b.end { a.end } else { b.end }
+    Span { start: lo, end: hi }
+}
+
+/// 1-based line and Unicode-character column position in source text.
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Compute 1-based `(line, col)` for `byte_offset` within `src`.
+/// Clamps `byte_offset` to `src.len()` and counts UTF-8 leading bytes as columns.
+pub fn line_col_at(src: str, byte_offset: u64) -> LineCol {
+    let limit: u64 = if byte_offset < src.len() { byte_offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = src.byte(i)
+        if b == 10u8 {
+            line += 1u64
+            col = 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    LineCol { line, col }
+}
+
+/// Categories of lexical and syntactic errors reported while parsing Nix code.
+@derive(Copy, Eq, Show)
+pub enum NixErrorKind {
+    /// Unrecognized or malformed lexical token (invalid character, bad path, bad float exponent).
+    InvalidToken,
+    /// Unterminated `"..."` or `''...''` string literal.
+    UnterminatedString,
+    /// Unterminated `/* ... */` block comment.
+    UnterminatedComment,
+    /// Unexpected token encountered where another construct was expected.
+    UnexpectedToken,
+    /// Trailing tokens remained after parsing the root expression.
+    UnexpectedExtra,
+    /// Specific token kind(s) were expected, but a different token was found.
+    UnexpectedWanted,
+    /// Formal pattern bound twice with `@` (e.g., `f @ { } @ g:`).
+    UnexpectedDoubleBind,
+    /// Reached end of input while more tokens were expected.
+    UnexpectedEof,
+    /// Reached end of input while specific token kind(s) were expected.
+    UnexpectedEofWanted,
+    /// Duplicate formal argument in a lambda pattern (e.g., `{ a, a }:`).
+    DuplicatedArgs,
+    /// Nesting depth exceeded the configured recursion limit (`MAX_DEPTH`).
+    RecursionLimitExceeded,
+    /// Input bytes were not valid UTF-8.
+    InvalidUtf8,
+}
+
+/// Detailed diagnostic produced by the Nix lexer or parser.
+@derive(Eq, Show)
+pub struct NixError {
+    pub kind: NixErrorKind,
+    pub span: Span,
+    pub line: u64,
+    pub col: u64,
+    pub message: str,
+}
+
+/// Create a `NixError` with automatically computed 1-based line and column.
+pub fn NixError.at(src: str, kind: NixErrorKind, span: Span, move message: str) -> NixError {
+    let lc: LineCol = line_col_at(src, span.start)
+    NixError { kind, span, line: lc.line, col: lc.col, message }
+}
+
+/// Create a `NixError` with explicit line and column coordinates.
+pub fn NixError.new(kind: NixErrorKind, span: Span, line: u64, col: u64, move message: str) -> NixError {
+    NixError { kind, span, line, col, message }
+}
+
+/// Format a `NixError` as a human-readable diagnostic string.
+pub fn NixError.format(e: NixError) -> str {
+    "${e.line}:${e.col} (${e.span.start}..${e.span.end}): ${e.message}"
+}

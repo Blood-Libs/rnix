@@ -1,0 +1,639 @@
+/// Static analyzer / linter for Nix expressions (`NIX001`–`NIX008`, inspired by `statix` and `deadnix`).
+///
+/// Rules implemented:
+/// - `NIX001`: Unused `let` binding
+/// - `NIX002`: Unused function parameter (ignores `_`-prefixed names)
+/// - `NIX003`: Redundant or nested `with` shadowing scope
+/// - `NIX004`: Redundant boolean `if` (`if c then true else false` / `if c then false else true`)
+/// - `NIX005`: Duplicate attribute key in the same attrset
+/// - `NIX006`: Empty `rec { }` or `rec { ... }` without any self-reference
+/// - `NIX007`: Obsolete legacy `let { ... }` expression
+/// - `NIX008`: Empty `inherit;` statement
+namespace rnix
+
+/// Severity level for static lint diagnostics.
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Warning,
+    Info,
+    Error,
+}
+
+/// Static analysis rule identifiers.
+@derive(Copy, Eq, Show)
+pub enum LintRule {
+    /// Unused `let` binding.
+    Nix001,
+    /// Unused function parameter (ignoring `_`-prefixed names).
+    Nix002,
+    /// Redundant or nested `with` shadowing scope.
+    Nix003,
+    /// Boolean `if` simplification (`if c then true else false` / `if c then false else true`).
+    Nix004,
+    /// Duplicate attribute key in the same attrset.
+    Nix005,
+    /// Empty or non-self-referential `rec { ... }`.
+    Nix006,
+    /// Obsolete legacy `let { ... }` syntax.
+    Nix007,
+    /// Empty `inherit;` statement.
+    Nix008,
+}
+
+/// Canonical code string (`"NIX001"`..`"NIX008"`) for a `LintRule`.
+pub fn LintRule.code(r: LintRule) -> str {
+    match r {
+        .Nix001 => "NIX001",
+        .Nix002 => "NIX002",
+        .Nix003 => "NIX003",
+        .Nix004 => "NIX004",
+        .Nix005 => "NIX005",
+        .Nix006 => "NIX006",
+        .Nix007 => "NIX007",
+        .Nix008 => "NIX008",
+    }
+}
+
+/// A single static lint finding with source coordinates and optional fix hint.
+@derive(Eq, Show)
+pub struct LintDiagnostic {
+    pub rule: LintRule,
+    pub code: str,
+    pub severity: LintSeverity,
+    pub span: Span,
+    pub line: u64,
+    pub col: u64,
+    pub message: str,
+    pub suggestion: Option<str>,
+}
+
+/// Format a `LintDiagnostic` as a single human-readable line.
+pub fn LintDiagnostic.format(d: LintDiagnostic) -> str {
+    "[${d.code}] ${d.line}:${d.col}: ${d.message}"
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScopeKind {
+    Let,
+    Lambda,
+    Rec,
+}
+
+priv struct BindingSlot {
+    name: str,
+    span: Span,
+    used: bool,
+}
+
+priv struct ScopeFrame {
+    kind: ScopeKind,
+    slots: Vec<BindingSlot>,
+    index: std.SecureMap<str, u64>,
+}
+
+@derive(Copy)
+priv struct WithFrame {
+    used: bool,
+}
+
+priv struct Linter {
+    scopes: Vec<ScopeFrame>,
+    with_stack: Vec<WithFrame>,
+    diagnostics: Vec<LintDiagnostic>,
+    seed: u64,
+}
+
+priv fn Linter.new(seed: u64) -> Linter {
+    Linter {
+        scopes: [],
+        with_stack: [],
+        diagnostics: [],
+        seed,
+    }
+}
+
+priv fn Linter.emit(
+    mut ln: Linter,
+    tree: NixTree,
+    rule: LintRule,
+    severity: LintSeverity,
+    span: Span,
+    move message: str,
+    move suggestion: Option<str>,
+) {
+    let lc: LineCol = line_col_at(tree.src, span.start)
+    ln.diagnostics.push(LintDiagnostic {
+        rule,
+        code: rule.code(),
+        severity,
+        span,
+        line: lc.line,
+        col: lc.col,
+        message,
+        suggestion,
+    })
+}
+
+priv fn Linter.push_scope(mut ln: Linter, kind: ScopeKind) {
+    ln.seed += 1u64
+    ln.scopes.push(ScopeFrame {
+        kind,
+        slots: [],
+        index: std.SecureMap.with_key(make_sip_key(ln.seed)),
+    })
+}
+
+priv fn Linter.add_binding(mut ln: Linter, move name: str, span: Span) {
+    let n: u64 = ln.scopes.len()
+    if n == 0u64 {
+        return
+    }
+    let idx: u64 = n - 1u64
+    if !ln.scopes[idx].index.contains_str(name) {
+        let slot_id: u64 = ln.scopes[idx].slots.len()
+        ln.scopes[idx].index.insert(name.clone(), slot_id)
+        ln.scopes[idx].slots.push(BindingSlot { name, span, used: false })
+    }
+}
+
+priv fn Linter.pop_scope(mut ln: Linter) -> Option<ScopeFrame> {
+    if ln.scopes.len() == 0u64 {
+        return .None
+    }
+    let r: Result<ScopeFrame, NotFound> = try ln.scopes.pop()
+    r.ok()
+}
+
+priv fn Linter.is_locally_bound(ln: Linter, name: str) -> bool {
+    let i: u64 = ln.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ln.scopes[i].index.contains_str(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_builtin_constant_ident(name: str) -> bool {
+    name == "true" || name == "false" || name == "null"
+}
+
+/// Resolve an identifier reference in lexical scope; if unresolved and non-constant, mark active `with` scopes used.
+priv fn Linter.mark_ref(mut ln: Linter, name: str, skip_top: bool) {
+    let limit: u64 = if skip_top && ln.scopes.len() > 0u64 {
+        ln.scopes.len() - 1u64
+    } else {
+        ln.scopes.len()
+    }
+    let i: u64 = limit
+    while i > 0u64 {
+        i -= 1u64
+        if ln.scopes[i].index.get_cloned_str(name) is .Some(slot_id) {
+            ln.scopes[i].slots[slot_id].used = true
+            return
+        }
+    }
+    // Identifier is free (not lexically bound); if inside `with` and not a trivial bool/null literal,
+    // mark the innermost `with` frame as used.
+    if !is_builtin_constant_ident(name) && ln.with_stack.len() > 0u64 {
+        let widx: u64 = ln.with_stack.len() - 1u64
+        ln.with_stack[widx].used = true
+    }
+}
+
+priv fn static_attr_name(tree: NixTree, a: Attr) -> Option<str> {
+    match a.kind {
+        .Ident { name } => .Some(name.clone()),
+        .Str { expr } => tree.static_str_value(expr),
+        .Dynamic { .. } => .None,
+    }
+}
+
+priv fn static_attrpath_key(tree: NixTree, path: Attrpath) -> Option<str> {
+    if path.attrs.is_empty() {
+        return .None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < path.attrs.len() {
+        if i > 0u64 {
+            buf.push_byte(0u8)
+        }
+        match static_attr_name(tree, path.attrs[i]) {
+            .Some(seg) => buf.push_str(seg),
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    .Some(buf.to_str() ?? "")
+}
+
+priv fn format_attrpath_label(tree: NixTree, path: Attrpath) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < path.attrs.len() {
+        if i > 0u64 {
+            buf.push_byte('.')
+        }
+        match static_attr_name(tree, path.attrs[i]) {
+            .Some(seg) => buf.push_str(seg),
+            .None => buf.push_str("$${...}"),
+        }
+        i += 1u64
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn Linter.check_duplicate_keys(mut ln: Linter, tree: NixTree, entries: [Entry]) {
+    ln.seed += 1u64
+    let seen: std.SecureMap<str, Span> = std.SecureMap.with_key(make_sip_key(ln.seed))
+    for entry in entries {
+        match entry {
+            .AttrpathValue { path, .. } => {
+                if static_attrpath_key(tree, path) is .Some(key) {
+                    if seen.contains_str(key) {
+                        let label: str = format_attrpath_label(tree, path)
+                        ln.emit(
+                            tree,
+                            .Nix005,
+                            .Error,
+                            path.span,
+                            "duplicate attribute key `${label}` in attrset",
+                            .Some("remove or rename the duplicate `${label}` attribute"),
+                        )
+                    } else {
+                        seen.insert(move key, path.span)
+                    }
+                }
+            },
+            .Inherit { attrs, .. } => {
+                for a in attrs {
+                    if static_attr_name(tree, a) is .Some(name) {
+                        if seen.contains_str(name) {
+                            ln.emit(
+                                tree,
+                                .Nix005,
+                                .Error,
+                                a.span,
+                                "duplicate attribute key `${name}` in attrset",
+                                .Some("remove the duplicate inherited attribute `${name}`"),
+                            )
+                        } else {
+                            seen.insert(move name, a.span)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn Linter.visit_attr(mut ln: Linter, tree: NixTree, a: Attr, depth: u64) {
+    match a.kind {
+        .Ident { .. } => (),
+        .Str { expr } => ln.visit_expr(tree, expr, depth + 1u64),
+        .Dynamic { expr } => ln.visit_expr(tree, expr, depth + 1u64),
+    }
+}
+
+priv fn Linter.visit_attrpath(mut ln: Linter, tree: NixTree, path: Attrpath, depth: u64) {
+    for a in path.attrs {
+        ln.visit_attr(tree, a, depth)
+    }
+}
+
+priv fn Linter.register_entry_bindings(mut ln: Linter, tree: NixTree, entries: [Entry]) {
+    for entry in entries {
+        match entry {
+            .AttrpathValue { path, .. } => {
+                if path.attrs.len() > 0u64 {
+                    if static_attr_name(tree, path.attrs[0u64]) is .Some(name) {
+                        ln.add_binding(move name, path.attrs[0u64].span)
+                    }
+                }
+            },
+            .Inherit { attrs, .. } => {
+                for a in attrs {
+                    if static_attr_name(tree, a) is .Some(name) {
+                        ln.add_binding(move name, a.span)
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn Linter.visit_entries_bodies(
+    mut ln: Linter,
+    tree: NixTree,
+    entries: [Entry],
+    inherit_reads_outer: bool,
+    depth: u64,
+) {
+    for entry in entries {
+        match entry {
+            .AttrpathValue { path, value, .. } => {
+                ln.visit_attrpath(tree, path, depth)
+                ln.visit_expr(tree, value, depth + 1u64)
+            },
+            .Inherit { from, attrs, span } => {
+                if attrs.is_empty() {
+                    ln.emit(
+                        tree,
+                        .Nix008,
+                        .Warning,
+                        span,
+                        "empty `inherit;` statement has no effect",
+                        .Some("remove empty `inherit;`"),
+                    )
+                }
+                match from {
+                    .Some(fe) => {
+                        ln.visit_expr(tree, fe, depth + 1u64)
+                        for a in attrs {
+                            ln.visit_attr(tree, a, depth)
+                        }
+                    },
+                    .None => {
+                        for a in attrs {
+                            match a.kind {
+                                .Ident { name } => ln.mark_ref(name, inherit_reads_outer),
+                                .Str { expr } => {
+                                    ln.visit_expr(tree, expr, depth + 1u64)
+                                    if tree.static_str_value(expr) is .Some(sname) {
+                                        ln.mark_ref(sname, inherit_reads_outer)
+                                    }
+                                },
+                                .Dynamic { expr } => ln.visit_expr(tree, expr, depth + 1u64),
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn unwrap_bool_ident(tree: NixTree, id: ExprId, ln: Linter, depth: u64) -> Option<bool> {
+    if depth >= MAX_DEPTH {
+        return .None
+    }
+    let .Some(n) = tree.node(id) else { return .None }
+    match n.kind {
+        .Paren { expr } => unwrap_bool_ident(tree, expr, ln, depth + 1u64),
+        .Ident { name } => {
+            if name == "true" && !ln.is_locally_bound("true") {
+                .Some(true)
+            } else if name == "false" && !ln.is_locally_bound("false") {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn Linter.visit_expr(mut ln: Linter, tree: NixTree, id: ExprId, depth: u64) {
+    if depth > MAX_DEPTH + 16u64 {
+        return
+    }
+    let .Some(node) = tree.node(id) else { return }
+    match node.kind {
+        .Ident { name } => {
+            ln.mark_ref(name, false)
+        },
+        .CurPos | .Literal { .. } | .Error { .. } => (),
+        .Str { parts, .. } => {
+            for p in parts {
+                if p is .Interpol { expr, .. } {
+                    ln.visit_expr(tree, expr, depth + 1u64)
+                }
+            }
+        },
+        .Path { parts, .. } => {
+            for p in parts {
+                if p is .Interpol { expr, .. } {
+                    ln.visit_expr(tree, expr, depth + 1u64)
+                }
+            }
+        },
+        .Paren { expr } => ln.visit_expr(tree, expr, depth + 1u64),
+        .List { items } => {
+            for item in items {
+                ln.visit_expr(tree, item, depth + 1u64)
+            }
+        },
+        .AttrSet { is_rec, entries } => {
+            ln.check_duplicate_keys(tree, entries)
+            if is_rec {
+                if entries.is_empty() {
+                    ln.emit(
+                        tree,
+                        .Nix006,
+                        .Warning,
+                        node.span,
+                        "empty `rec { }` does not need `rec`",
+                        .Some("replace `rec { }` with `{ }`"),
+                    )
+                } else {
+                    ln.push_scope(.Rec)
+                    ln.register_entry_bindings(tree, entries)
+                    ln.visit_entries_bodies(tree, entries, true, depth)
+                    if ln.pop_scope() is .Some(frame) {
+                        let any_used: bool = for slot in frame.slots {
+                            if slot.used { break true }
+                        } else {
+                            false
+                        }
+                        if !any_used {
+                            ln.emit(
+                                tree,
+                                .Nix006,
+                                .Warning,
+                                node.span,
+                                "`rec` attrset has no self-references",
+                                .Some("remove unnecessary `rec` keyword"),
+                            )
+                        }
+                    }
+                }
+            } else {
+                ln.visit_entries_bodies(tree, entries, false, depth)
+            }
+        },
+        .LetIn { entries, body } => {
+            ln.check_duplicate_keys(tree, entries)
+            ln.push_scope(.Let)
+            ln.register_entry_bindings(tree, entries)
+            ln.visit_entries_bodies(tree, entries, true, depth)
+            ln.visit_expr(tree, body, depth + 1u64)
+            if ln.pop_scope() is .Some(frame) {
+                for slot in frame.slots {
+                    if !slot.used && !slot.name.starts_with("_") {
+                        ln.emit(
+                            tree,
+                            .Nix001,
+                            .Warning,
+                            slot.span,
+                            "unused `let` binding `${slot.name}`",
+                            .Some("remove `${slot.name}` or prefix with `_`"),
+                        )
+                    }
+                }
+            }
+        },
+        .LegacyLet { entries } => {
+            ln.emit(
+                tree,
+                .Nix007,
+                .Warning,
+                node.span,
+                "obsolete legacy `let { ... }` syntax",
+                .Some("rewrite using `let ... in ...`"),
+            )
+            ln.check_duplicate_keys(tree, entries)
+            ln.push_scope(.Rec)
+            ln.register_entry_bindings(tree, entries)
+            ln.visit_entries_bodies(tree, entries, true, depth)
+            let _ = ln.pop_scope()
+        },
+        .With { env, body } => {
+            ln.visit_expr(tree, env, depth + 1u64)
+            let is_nested: bool = ln.with_stack.len() > 0u64
+            if is_nested {
+                ln.emit(
+                    tree,
+                    .Nix003,
+                    .Warning,
+                    node.span,
+                    "nested `with` shadows enclosing `with` scope",
+                    .Some("prefer explicit attribute access or `inherit` instead of nested `with`"),
+                )
+            }
+            ln.with_stack.push(WithFrame { used: false })
+            ln.visit_expr(tree, body, depth + 1u64)
+            let frame_used: bool = match try ln.with_stack.pop() {
+                .Ok(wf) => wf.used,
+                .Err(_) => true,
+            }
+            if !is_nested && !frame_used {
+                ln.emit(
+                    tree,
+                    .Nix003,
+                    .Warning,
+                    node.span,
+                    "redundant `with` brings no referenced free variables into scope",
+                    .Some("remove redundant `with` expression"),
+                )
+            }
+        },
+        .Assert { cond, body } => {
+            ln.visit_expr(tree, cond, depth + 1u64)
+            ln.visit_expr(tree, body, depth + 1u64)
+        },
+        .IfElse { cond, then_branch, else_branch } => {
+            let tb: Option<bool> = unwrap_bool_ident(tree, then_branch, ln, 0u64)
+            let eb: Option<bool> = unwrap_bool_ident(tree, else_branch, ln, 0u64)
+            match (tb, eb) {
+                (.Some(true), .Some(false)) => {
+                    ln.emit(
+                        tree,
+                        .Nix004,
+                        .Warning,
+                        node.span,
+                        "redundant boolean `if ... then true else false`",
+                        .Some("simplify directly to the condition expression"),
+                    )
+                },
+                (.Some(false), .Some(true)) => {
+                    ln.emit(
+                        tree,
+                        .Nix004,
+                        .Warning,
+                        node.span,
+                        "redundant boolean `if ... then false else true`",
+                        .Some("simplify to `!(cond)`"),
+                    )
+                },
+                _ => (),
+            }
+            ln.visit_expr(tree, cond, depth + 1u64)
+            ln.visit_expr(tree, then_branch, depth + 1u64)
+            ln.visit_expr(tree, else_branch, depth + 1u64)
+        },
+        .Lambda { param, body } => {
+            ln.push_scope(.Lambda)
+            match param {
+                .Ident { name, span } => {
+                    ln.add_binding(name.clone(), span)
+                    ln.visit_expr(tree, body, depth + 1u64)
+                },
+                .Pattern { pat } => {
+                    if pat.bind_name is .Some(bn) {
+                        let bsp: Span = pat.bind_span ?? pat.span
+                        ln.add_binding(bn.clone(), bsp)
+                    }
+                    for pe in pat.entries {
+                        ln.add_binding(pe.name.clone(), pe.name_span)
+                    }
+                    // Pattern defaults can reference sibling pattern entries and enclosing scope.
+                    for pe in pat.entries {
+                        if pe.default is .Some(def) {
+                            ln.visit_expr(tree, def, depth + 1u64)
+                        }
+                    }
+                    ln.visit_expr(tree, body, depth + 1u64)
+                },
+            }
+            if ln.pop_scope() is .Some(frame) {
+                for slot in frame.slots {
+                    if !slot.used && !slot.name.starts_with("_") {
+                        ln.emit(
+                            tree,
+                            .Nix002,
+                            .Warning,
+                            slot.span,
+                            "unused function parameter `${slot.name}`",
+                            .Some("prefix `${slot.name}` with `_` or remove it"),
+                        )
+                    }
+                }
+            }
+        },
+        .Apply { func, arg } => {
+            ln.visit_expr(tree, func, depth + 1u64)
+            ln.visit_expr(tree, arg, depth + 1u64)
+        },
+        .Select { target, path, default_expr } => {
+            ln.visit_expr(tree, target, depth + 1u64)
+            ln.visit_attrpath(tree, path, depth)
+            if default_expr is .Some(def) {
+                ln.visit_expr(tree, def, depth + 1u64)
+            }
+        },
+        .HasAttr { target, path } => {
+            ln.visit_expr(tree, target, depth + 1u64)
+            ln.visit_attrpath(tree, path, depth)
+        },
+        .UnaryOp { expr, .. } => ln.visit_expr(tree, expr, depth + 1u64),
+        .BinOp { lhs, rhs, .. } => {
+            ln.visit_expr(tree, lhs, depth + 1u64)
+            ln.visit_expr(tree, rhs, depth + 1u64)
+        },
+    }
+}
+
+/// Run all static lint checks (`NIX001`–`NIX008`) over a parsed `NixTree`.
+pub fn lint(tree: NixTree) -> Vec<LintDiagnostic> {
+    let ln: Linter = Linter.new(tree.src.len() ^ tree.nodes.len())
+    ln.visit_expr(tree, tree.root, 0u64)
+    ln.diagnostics
+}
+
+/// Convenience helper: parse `src` and run all static lint checks (`NIX001`–`NIX008`).
+pub fn lint_source(src: str) -> Vec<LintDiagnostic> {
+    let res: ParseResult = parse(src)
+    lint(res.tree)
+}

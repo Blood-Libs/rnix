@@ -1,0 +1,191 @@
+/// Token kinds and lossless source tokens for the Nix Expression Language.
+namespace rnix
+
+/// All lexical token kinds of the Nix Expression Language (aligned with `rnix-parser`'s `SyntaxKind`).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Operators & punctuation
+    Add,
+    AndAnd,
+    Assign,
+    At,
+    Colon,
+    Comma,
+    Concat,
+    Div,
+    Dot,
+    Ellipsis,
+    Equal,
+    Implication,
+    Invert,
+    LBrace,
+    LBrack,
+    LParen,
+    Less,
+    LessOrEq,
+    More,
+    MoreOrEq,
+    Mul,
+    NotEqual,
+    OrOr,
+    PipeLeft,
+    PipeRight,
+    Question,
+    RBrace,
+    RBrack,
+    RParen,
+    Semicolon,
+    Sub,
+    Update,
+
+    // Keywords
+    Assert,
+    Else,
+    If,
+    In,
+    Inherit,
+    Let,
+    Or,
+    Rec,
+    Then,
+    With,
+
+    // Identifiers, literals, paths, strings & interpolation
+    Ident,
+    CurPos,
+    Integer,
+    Float,
+    Uri,
+    PathAbs,
+    PathHome,
+    PathRel,
+    PathSearch,
+    StringStart,
+    StringContent,
+    StringEnd,
+    InterpolStart,
+    InterpolEnd,
+
+    // Trivia & sentinel
+    Whitespace,
+    Comment,
+    Error,
+    Eof,
+}
+
+/// Returns true if `k` is whitespace or a comment (skipped by grammar rules, preserved losslessly).
+pub fn TokenKind.is_trivia(k: TokenKind) -> bool {
+    k is .Whitespace | .Comment
+}
+
+/// Returns true if `k` is a numeric, path, or URI literal token.
+pub fn TokenKind.is_literal(k: TokenKind) -> bool {
+    k is .Float | .Integer | .PathAbs | .PathRel | .PathHome | .PathSearch | .Uri
+}
+
+/// Returns true if `k` is one of the four Nix path token kinds.
+pub fn TokenKind.is_path(k: TokenKind) -> bool {
+    k is .PathAbs | .PathRel | .PathHome | .PathSearch
+}
+
+/// Returns true if a token of kind `k` can begin a function application argument (`expr_select`).
+pub fn TokenKind.is_fn_arg(k: TokenKind) -> bool {
+    if k is .Rec | .LBrace | .LBrack | .LParen | .StringStart | .Ident | .CurPos {
+        true
+    } else {
+        k.is_literal()
+    }
+}
+
+/// Canonical `rnix-parser` `TOKEN_*` name for diagnostics, dumps, and JSON export.
+pub fn TokenKind.name(k: TokenKind) -> str {
+    match k {
+        .Add => "TOKEN_ADD",
+        .AndAnd => "TOKEN_AND_AND",
+        .Assign => "TOKEN_ASSIGN",
+        .Assert => "TOKEN_ASSERT",
+        .At => "TOKEN_AT",
+        .Colon => "TOKEN_COLON",
+        .Comma => "TOKEN_COMMA",
+        .Comment => "TOKEN_COMMENT",
+        .Concat => "TOKEN_CONCAT",
+        .CurPos => "TOKEN_CUR_POS",
+        .Div => "TOKEN_DIV",
+        .Dot => "TOKEN_DOT",
+        .Ellipsis => "TOKEN_ELLIPSIS",
+        .Else => "TOKEN_ELSE",
+        .Equal => "TOKEN_EQUAL",
+        .Error => "TOKEN_ERROR",
+        .Float => "TOKEN_FLOAT",
+        .Ident => "TOKEN_IDENT",
+        .If => "TOKEN_IF",
+        .Implication => "TOKEN_IMPLICATION",
+        .In => "TOKEN_IN",
+        .Inherit => "TOKEN_INHERIT",
+        .Integer => "TOKEN_INTEGER",
+        .InterpolEnd => "TOKEN_INTERPOL_END",
+        .InterpolStart => "TOKEN_INTERPOL_START",
+        .Invert => "TOKEN_INVERT",
+        .LBrace => "TOKEN_L_BRACE",
+        .LBrack => "TOKEN_L_BRACK",
+        .LParen => "TOKEN_L_PAREN",
+        .Less => "TOKEN_LESS",
+        .LessOrEq => "TOKEN_LESS_OR_EQ",
+        .Let => "TOKEN_LET",
+        .More => "TOKEN_MORE",
+        .MoreOrEq => "TOKEN_MORE_OR_EQ",
+        .Mul => "TOKEN_MUL",
+        .NotEqual => "TOKEN_NOT_EQUAL",
+        .Or => "TOKEN_OR",
+        .OrOr => "TOKEN_OR_OR",
+        .PathAbs => "TOKEN_PATH_ABS",
+        .PathHome => "TOKEN_PATH_HOME",
+        .PathRel => "TOKEN_PATH_REL",
+        .PathSearch => "TOKEN_PATH_SEARCH",
+        .PipeLeft => "TOKEN_PIPE_LEFT",
+        .PipeRight => "TOKEN_PIPE_RIGHT",
+        .Question => "TOKEN_QUESTION",
+        .RBrace => "TOKEN_R_BRACE",
+        .RBrack => "TOKEN_R_BRACK",
+        .RParen => "TOKEN_R_PAREN",
+        .Rec => "TOKEN_REC",
+        .Semicolon => "TOKEN_SEMICOLON",
+        .StringContent => "TOKEN_STRING_CONTENT",
+        .StringEnd => "TOKEN_STRING_END",
+        .StringStart => "TOKEN_STRING_START",
+        .Sub => "TOKEN_SUB",
+        .Then => "TOKEN_THEN",
+        .Update => "TOKEN_UPDATE",
+        .Uri => "TOKEN_URI",
+        .Whitespace => "TOKEN_WHITESPACE",
+        .With => "TOKEN_WITH",
+        .Eof => "TOKEN_EOF",
+    }
+}
+
+/// A single lexical token with exact byte span and 1-based line/column start coordinates.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Slice the exact source substring covered by `t`, returning `""` if out of bounds.
+pub fn Token.text(t: Token, src: str) -> view str {
+    if t.span.start <= t.span.end
+        && t.span.end <= src.len()
+        && src.is_char_boundary(t.span.start)
+        && src.is_char_boundary(t.span.end)
+    {
+        src[t.span.start..t.span.end]
+    } else {
+        ""
+    }
+}
+
+/// Returns true iff this token is trivia (`Whitespace` or `Comment`).
+pub fn Token.is_trivia(t: Token) -> bool {
+    t.kind.is_trivia()
+}
