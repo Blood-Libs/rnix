@@ -1,5 +1,9 @@
 # rnix (Pure Blood `v0.0.26`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rnix@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood implementation of a lossless **Nix Expression Language** lexer, arena AST parser, canonical formatter, indented-string normalizer, RFC 8259 JSON exporter, and static analyzer/linter (`NIX001`–`NIX008`), ported from [`NixOS/rnix-parser`](https://github.com/NixOS/rnix-parser).
 
 - **100% pure:** `caps: []`, zero `unsafe`, zero `extern service`, zero OS/disk I/O, zero external dependencies (only `std`).
@@ -123,6 +127,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rnix` 0.15.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`7738294959001930717`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 77-rnix Benchmark Workload (Nix Expression Language Lossless Parse, Reconstruct & AST Node Census)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.485 ms/call | 4.004 ms/call | **Blood 2.70× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1872 KiB | 2156 KiB | -13% |
+| **Native ELF binary** (stripped release) | 224.8 KiB | 355.6 KiB | -37% |
+| **Release build time** (cold) | 2.2s | 4.9s | 2.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.984 ms/call | 6.775 ms/call | **Blood 2.27× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 103.4 KiB / **36.3 KiB** | 84.7 KiB / 30.0 KiB | +21% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 64.9 KiB / **28.8 KiB** | 56.6 KiB / 25.6 KiB | +12% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0` (1.06s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.70× faster natively** (`1.485 ms` vs `4.004 ms`) and **Blood is 2.27× faster in WASM32** (+12% `Oz` gz), with `0 unsafe`, `caps: []`, -37% native ELF, and -13% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
